@@ -1,0 +1,2 @@
+run_number,utc,commit,mode,status,tasks_solved,tasks_total,median_tokens,latency_ms,latency_statistic,failure_categories,profile,evidence_budget,changes_since_previous,internal_practices_left,official_practices_left,finals_left
+example,YYYY-MM-DDThh:mm:ssZ,REVISION,practice,planned,,,,,,,balanced,512,Compare against the previous approved revision,,,
