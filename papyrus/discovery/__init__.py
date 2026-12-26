@@ -7,6 +7,7 @@ from papyrus.discovery.providers import (
     DuckDuckGoHTMLProvider,
     LocalCorpusProvider,
     SearXNGProvider,
+    TavilyProvider,
 )
 from papyrus.discovery.source import (
     ConfiguredSourceSearchAdapter,
@@ -36,6 +37,7 @@ __all__ = [
     "SearXNGProvider",
     "SourceConvention",
     "SourceSearchAdapter",
+    "TavilyProvider",
     "account_headers_for_origin",
     "deduplicate_candidates",
     "deduplication_key",

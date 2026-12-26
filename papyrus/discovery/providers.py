@@ -7,13 +7,15 @@ to external public search services.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+from pydantic import SecretStr
 
 from papyrus.core.interfaces import Candidate, EngineFailure, SearchContext
 from papyrus.discovery.source import SourceConvention, parse_html_candidates, parse_json_candidates
@@ -102,11 +104,13 @@ class LocalCorpusProvider:
         *,
         provider_name: str = "local-corpus",
         match_all: bool = False,
+        preserve_unverified_snippetless: bool = True,
         max_candidates: int = 50,
     ) -> None:
         self._candidates = tuple(candidates)
         self._name = provider_name
         self._match_all = match_all
+        self._preserve_unverified_snippetless = preserve_unverified_snippetless
         self._max_candidates = max_candidates
 
     @property
@@ -149,7 +153,170 @@ class LocalCorpusProvider:
                 matched.append(item)
                 if len(matched) >= self._max_candidates:
                     break
+        if (
+            not matched
+            and self._preserve_unverified_snippetless
+            and len(deduped) == 1
+            and not deduped[0].snippet.strip()
+        ):
+            return deduped[:1]
         return matched
+
+
+class TavilyProvider:
+    """Optional Tavily Search API provider (POST https://api.tavily.com/search).
+
+    Official API reference: https://docs.tavily.com/documentation/api-reference/endpoint/search
+    Reads credentials solely from the `TAVILY_API_KEY` environment variable (via `from_env`) or
+    an explicit `SecretStr`. Never accepts `Account`, never follows redirects, never prints or
+    logs the key, and refuses non-HTTPS endpoints by default so the Bearer token cannot leak.
+    """
+
+    DEFAULT_ENDPOINT = "https://api.tavily.com/search"
+
+    def __init__(
+        self,
+        api_key: str | SecretStr,
+        *,
+        endpoint: str = DEFAULT_ENDPOINT,
+        provider_name: str = "tavily",
+        search_depth: Literal["basic", "advanced"] = "basic",
+        topic: Literal["general", "news", "finance"] = "general",
+        max_candidates: int = 10,
+        apply_freshness_time_range: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 10.0,
+        max_response_bytes: int = 2 * 1024 * 1024,
+        require_https: bool = True,
+        allow_private_hosts: bool = False,
+    ) -> None:
+        raw_key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else api_key
+        cleaned_key = raw_key.strip()
+        if not cleaned_key or "\r" in cleaned_key or "\n" in cleaned_key:
+            raise ValueError("Invalid Tavily API key")
+        if not is_valid_http_url(endpoint):
+            raise ValueError("Invalid Tavily endpoint URL")
+        if require_https and urlsplit(endpoint).scheme.lower() != "https":
+            raise ValueError("Tavily endpoint must use HTTPS")
+        if is_unsafe_ip_literal(endpoint, allow_private_hosts=allow_private_hosts):
+            raise ValueError("Disallowed Tavily endpoint host")
+        if not 1 <= max_candidates <= 20:
+            raise ValueError("Tavily max_candidates must be between 1 and 20")
+
+        self._api_key = SecretStr(cleaned_key)
+        self._endpoint = endpoint
+        self._name = provider_name
+        self._search_depth = search_depth
+        self._topic = topic
+        self._max_candidates = max_candidates
+        self._apply_freshness_time_range = apply_freshness_time_range
+        self._transport = transport
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._max_response_bytes = max_response_bytes
+        self._convention = SourceConvention(
+            method="POST",
+            query_param="query",
+            response_format="json",
+            json_items_path=("results",),
+            url_keys=("url",),
+            title_keys=("title",),
+            snippet_keys=("content", "snippet"),
+            date_keys=("published_date", "date"),
+            max_candidates=max_candidates,
+            send_account_cookie=False,
+        )
+
+    @classmethod
+    def from_env(cls, **kwargs: Any) -> TavilyProvider | None:
+        """Construct from TAVILY_API_KEY if present and non-empty; return None otherwise."""
+        key = os.environ.get("TAVILY_API_KEY", "").strip()
+        if not key:
+            return None
+        return cls(SecretStr(key), **kwargs)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def __repr__(self) -> str:
+        return f"TavilyProvider(endpoint={self._endpoint!r}, topic={self._topic!r}, redacted=True)"
+
+    def _build_payload(self, context: SearchContext) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": context.query,
+            "search_depth": self._search_depth,
+            "topic": self._topic,
+            "max_results": self._max_candidates,
+            "include_answer": False,
+            "include_raw_content": False,
+            "include_images": False,
+        }
+        if self._apply_freshness_time_range and context.freshness is not None:
+            days = context.freshness.max_age_days
+            if days <= 1:
+                payload["time_range"] = "day"
+            elif days <= 7:
+                payload["time_range"] = "week"
+            elif days <= 31:
+                payload["time_range"] = "month"
+            elif days <= 366:
+                payload["time_range"] = "year"
+        return payload
+
+    async def _post_json(self, active: httpx.AsyncClient, payload: dict[str, Any]) -> bytes:
+        headers = {
+            "Authorization": f"Bearer {self._api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+        }
+        async with active.stream(
+            "POST", self._endpoint, headers=headers, json=payload, follow_redirects=False
+        ) as response:
+            if response.status_code in {401, 403, 429}:
+                raise EngineFailure("blocked")
+            if response.status_code in {400, 422}:
+                raise EngineFailure("unsupported")
+            if response.status_code == 404:
+                raise EngineFailure("not_found")
+            if response.status_code >= 400 or response.is_redirect:
+                raise EngineFailure("internal")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > self._max_response_bytes:
+                    raise EngineFailure("internal")
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    async def search(self, context: SearchContext) -> list[Candidate]:
+        if not context.query.strip():
+            return []
+        payload = self._build_payload(context)
+        try:
+            if self._client is not None:
+                raw = await self._post_json(self._client, payload)
+            else:
+                async with httpx.AsyncClient(
+                    transport=self._transport,
+                    timeout=self._timeout_seconds,
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as owned:
+                    raw = await self._post_json(owned, payload)
+        except EngineFailure:
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise
+        except Exception:
+            raise EngineFailure("internal") from None
+
+        try:
+            data = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, ValueError):
+            raise EngineFailure("internal") from None
+        return parse_json_candidates(data, base_url=self._endpoint, convention=self._convention)
 
 
 class SearXNGProvider:

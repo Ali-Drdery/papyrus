@@ -18,6 +18,7 @@ from papyrus.discovery import (
     ProductionDiscovery,
     SearXNGProvider,
     SourceConvention,
+    TavilyProvider,
     account_headers_for_origin,
     deduplicate_candidates,
     deduplication_key,
@@ -526,3 +527,213 @@ async def test_ddg_provider_blocks_challenge_and_unwraps_uddg_links():
     assert len(items) == 1
     assert items[0].url == "https://docs.example.org/ref"
     assert items[0].snippet == "Official docs snippet."
+
+
+def test_normalize_date_supports_rfc2822():
+    assert normalize_date("Mon, 01 Jun 2026 12:00:00 GMT") == "2026-06-01"
+    assert normalize_date("not an rfc date") is None
+
+
+def test_tavily_from_env_and_validation(monkeypatch):
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    assert TavilyProvider.from_env() is None
+
+    monkeypatch.setenv("TAVILY_API_KEY", "   ")
+    assert TavilyProvider.from_env() is None
+
+    fake_key = "tvly-synthetic-test-marker-do-not-use"
+    monkeypatch.setenv("TAVILY_API_KEY", fake_key)
+    provider = TavilyProvider.from_env()
+    assert provider is not None
+    assert fake_key not in repr(provider)
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        TavilyProvider(fake_key, endpoint="http://api.tavily.com/search")
+    with pytest.raises(ValueError, match="key"):
+        TavilyProvider("tvly-bad\r\nkey")
+    with pytest.raises(ValueError, match="max_candidates"):
+        TavilyProvider(fake_key, max_candidates=25)
+    with pytest.raises(ValueError, match="host"):
+        TavilyProvider(fake_key, endpoint="https://169.254.169.254/search")
+
+
+async def test_tavily_request_shape_rfc2822_date_and_dedup():
+    fake_key = "tvly-synthetic-unit-key"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            json={
+                "query": "protocol spec",
+                "results": [
+                    {
+                        "url": "https://docs.example.org/spec?utm_source=tavily",
+                        "title": "Official Spec",
+                        "content": "Concise excerpt.",
+                        "score": 0.94,
+                        "published_date": "Mon, 01 Jun 2026 12:00:00 GMT",
+                    },
+                    {
+                        "url": "https://docs.example.org/spec",
+                        "title": "Official Spec",
+                        "content": "Concise excerpt.",
+                        "score": 0.91,
+                        "published_date": "2026-06-01",
+                    },
+                    {
+                        "url": "https://standards.example.org/rfc",
+                        "title": "Standards RFC",
+                        "content": "Reference details.",
+                        "published_date": "2025-11-12",
+                    },
+                ],
+            },
+        )
+
+    provider = TavilyProvider(
+        SecretStr(fake_key),
+        search_depth="advanced",
+        apply_freshness_time_range=True,
+        transport=httpx.MockTransport(handler),
+    )
+    hits = await provider.search(_ctx("protocol spec", days=7))
+    assert len(hits) == 2
+    assert hits[0].url == "https://docs.example.org/spec?utm_source=tavily"
+    assert hits[0].date == "2026-06-01"
+    assert hits[1].url == "https://standards.example.org/rfc"
+    assert hits[1].date == "2025-11-12"
+
+    req = seen[0]
+    assert req.method == "POST"
+    assert str(req.url) == "https://api.tavily.com/search"
+    assert req.headers["authorization"] == f"Bearer {fake_key}"
+    payload = json.loads(req.content.decode())
+    assert payload == {
+        "query": "protocol spec",
+        "search_depth": "advanced",
+        "topic": "general",
+        "max_results": 10,
+        "include_answer": False,
+        "include_raw_content": False,
+        "include_images": False,
+        "time_range": "week",
+    }
+
+    # By default, time_range is omitted so `as of` historical queries are not filtered out.
+    default_provider = TavilyProvider(SecretStr(fake_key), transport=httpx.MockTransport(handler))
+    await default_provider.search(_ctx("protocol spec", days=7))
+    assert "time_range" not in json.loads(seen[1].content.decode())
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_code"),
+    [
+        (401, "blocked"),
+        (403, "blocked"),
+        (429, "blocked"),
+        (400, "unsupported"),
+        (422, "unsupported"),
+        (404, "not_found"),
+        (500, "internal"),
+        (302, "internal"),
+    ],
+)
+async def test_tavily_error_mapping(status: int, expected_code: str):
+    fake_key = "tvly-synthetic-err-key"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, headers={"Location": "https://other.invalid/"})
+
+    provider = TavilyProvider(SecretStr(fake_key), transport=httpx.MockTransport(handler))
+    with pytest.raises(EngineFailure) as exc:
+        await provider.search(_ctx("test"))
+    assert exc.value.code == expected_code
+    assert fake_key not in str(exc.value)
+
+
+async def test_tavily_timeout_bad_json_source_isolation_and_failover(caplog):
+    fake_key = "tvly-synthetic-secret-key"
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"timeout with {fake_key}", request=request)
+
+    timeout_tavily = TavilyProvider(
+        SecretStr(fake_key), transport=httpx.MockTransport(timeout_handler)
+    )
+    with pytest.raises(httpx.TimeoutException):
+        await timeout_tavily.search(_ctx("test"))
+    assert fake_key not in caplog.text
+
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, text="{broken")
+
+    bad_tavily = TavilyProvider(
+        SecretStr(fake_key), transport=httpx.MockTransport(bad_json_handler)
+    )
+    with pytest.raises(EngineFailure) as exc:
+        await bad_tavily.search(_ctx("test"))
+    assert exc.value.code == "internal"
+
+    # Source isolation: Tavily must NEVER be invoked when benchmark source.search_url is set.
+    tavily_called = False
+
+    def spy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tavily_called
+        tavily_called = True
+        return httpx.Response(429, text="rate limited")
+
+    spy_tavily = TavilyProvider(SecretStr(fake_key), transport=httpx.MockTransport(spy_handler))
+    discovery_iso = ProductionDiscovery(source_adapter=None, providers=(spy_tavily,))
+    with pytest.raises(EngineFailure) as exc2:
+        await discovery_iso.discover(
+            _ctx("secret"),
+            source=Source(search_url="https://private.invalid/search"),
+            account=_make_account("https://private.invalid/login"),
+        )
+    assert exc2.value.code == "unsupported"
+    assert not tavily_called
+
+    # Graceful failover: Tavily 429 falls back cleanly to SearXNG without leaking credentials.
+    seen_searx_headers: list[httpx.Headers] = []
+
+    def searx_ok(request: httpx.Request) -> httpx.Response:
+        seen_searx_headers.append(request.headers)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            json={"results": [{"url": "https://docs.example.org/ok", "title": "Fallback Doc"}]},
+        )
+
+    searx = SearXNGProvider("https://searx.invalid", transport=httpx.MockTransport(searx_ok))
+    discovery = ProductionDiscovery(providers=(spy_tavily, searx))
+    results = await discovery.discover(
+        _ctx("fallback query"), source=None, account=_make_account("https://vault.invalid/login")
+    )
+    assert [r.url for r in results] == ["https://docs.example.org/ok"]
+    assert "authorization" not in seen_searx_headers[0]
+    assert "cookie" not in seen_searx_headers[0]
+
+
+async def test_local_corpus_preserves_sole_snippetless_candidate_without_breaking_no_match():
+    sole = (Candidate("https://archive.invalid/imprint", "Binding guild imprint"),)
+    query = "Read the inscription again after a second inspection."
+
+    assert [c.url for c in await LocalCorpusProvider(sole).search(_ctx(query))] == [
+        "https://archive.invalid/imprint"
+    ]
+    assert (
+        await LocalCorpusProvider(sole, preserve_unverified_snippetless=False).search(_ctx(query))
+        == []
+    )
+    # Empty corpus, multi-doc snippet-less, and sole doc WITH snippet all stay [].
+    assert await LocalCorpusProvider(()).search(_ctx(query)) == []
+    multi = (
+        Candidate("https://archive.invalid/a", "Cafeteria Menu"),
+        Candidate("https://archive.invalid/b", "Parking Passes"),
+    )
+    assert await LocalCorpusProvider(multi).search(_ctx("lunar iceboat")) == []
+    with_snippet = (Candidate("https://archive.invalid/menu", "Cafeteria Menu", "Soup daily."),)
+    assert await LocalCorpusProvider(with_snippet).search(_ctx("lunar iceboat")) == []
