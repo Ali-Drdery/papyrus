@@ -14,7 +14,8 @@ All five protocols in [interfaces.py](../papyrus/core/interfaces.py) and all `ag
 | `ProductionDiscovery` | Implements `papyrus.core.interfaces.Discovery`. Enforces strict source isolation, account scoping, URL validation, deduplication, and provider timeouts. |
 | `ConfiguredSourceSearchAdapter` | Isolates `source.search_url` behind explicit `SourceConvention` configuration. Supports JSON/HTML responses, GET/POST, injected `httpx.AsyncBaseTransport` or `httpx.AsyncClient`, forced `follow_redirects=False`, IP-literal SSRF checks, byte caps, and origin-scoped cookies. |
 | `SourceConvention` | Frozen dataclass specifying verified request/response mappings (`method`, `query_param`, optional `role_param`/`freshness_param`, `response_format`, JSON path/key mappings, HTML CSS selector, `send_account_cookie`). |
-| `LocalCorpusProvider` | Offline, stemmed token-matching discovery over an explicit in-memory `Sequence[Candidate]`. |
+| `LocalCorpusProvider` | Offline, stemmed token-matching discovery over an explicit in-memory `Sequence[Candidate]`. Supports `preserve_unverified_snippetless=True` for unindexed sole-candidate corpora without breaking multi-doc or empty `no-match` behavior. |
+| `TavilyProvider` | Optional Tavily Search API provider (`POST https://api.tavily.com/search`). Reads key strictly from `TAVILY_API_KEY` via `TavilyProvider.from_env()` (stored as `SecretStr`), forces HTTPS and `follow_redirects=False`, never accepts `Account`, and parses ISO + RFC 2822 dates. |
 | `SearXNGProvider` | Optional free/self-hosted SearXNG JSON provider (no paid API key required, never accepts `Account`). |
 | `DuckDuckGoHTMLProvider` | Optional free public HTML search provider (never accepts `Account`, unwraps `//duckduckgo.com/l/?uddg=...`, and raises `EngineFailure("blocked")` on HTTP 202/401/403/429 or challenge pages). |
 | `ConfiguredPublicSearchProvider` | Generic configurable public HTTP search provider (never accepts `Account`). |
@@ -65,7 +66,8 @@ Consequently, `ConfiguredSourceSearchAdapter` **refuses unconfigured URLs with `
 
 | Provider | Status | Notes |
 | --- | --- | --- |
-| `LocalCorpusProvider` | Verified offline | Deterministic stemmed lexical search over caller-supplied `Candidate` records. |
+| `LocalCorpusProvider` | Verified offline | Deterministic stemmed lexical search over caller-supplied `Candidate` records; preserves sole snippet-less candidate (scored low-trust by `HybridRanker`) while keeping empty/multi-doc/snippet-mismatch queries returning `[]`. |
+| `TavilyProvider` | **Pending live** (awaiting `TAVILY_API_KEY`) | Official `POST https://api.tavily.com/search` implementation verified offline via `httpx.MockTransport` (auth header, payload shape, RFC 2822 dates, dedup, timeouts, 400/401/403/404/422/429/500/302 mapping, failover). `TAVILY_API_KEY` is not set in this environment. |
 | `DuckDuckGoHTMLProvider` | Blocked live | `https://html.duckduckgo.com/html/` returned HTTP `202` with `anomaly-modal` anti-bot challenge from this environment. Updated to raise `EngineFailure("blocked")` instead of returning `[]`, and to unwrap `//duckduckgo.com/l/?uddg=...` URLs safely offline. We do not evade or solve bot checks. |
 | `SearXNGProvider` | Untested live | Requires a caller-supplied self-hosted/public instance URL (`base_url`); public instances are volatile/rate-limited. Verified offline via `httpx.MockTransport`. |
 | `ConfiguredPublicSearchProvider` | Untested live | Generic configurable adapter for any authorized public HTTP search endpoint. Verified offline via `httpx.MockTransport`. |
@@ -77,7 +79,12 @@ from dataclasses import replace
 
 from papyrus.api.app import create_app
 from papyrus.core.config import Settings
-from papyrus.discovery import ConfiguredSourceSearchAdapter, ProductionDiscovery, SourceConvention
+from papyrus.discovery import (
+    ConfiguredSourceSearchAdapter,
+    ProductionDiscovery,
+    SourceConvention,
+    TavilyProvider,
+)
 from papyrus.ranking import HybridRanker, RankerConfig
 
 # Configure ONLY organizer-verified source.search_url conventions:
@@ -87,7 +94,10 @@ source_adapter = ConfiguredSourceSearchAdapter(
     },
     allow_private_hosts=False,  # Set True only for an authorized local/private test site.
 )
-discovery = ProductionDiscovery(source_adapter=source_adapter, providers=())
+# Optional live web provider (enabled ONLY when TAVILY_API_KEY is exported in environment):
+tavily = TavilyProvider.from_env()
+providers = (tavily,) if tavily is not None else ()
+discovery = ProductionDiscovery(source_adapter=source_adapter, providers=providers)
 ranker = HybridRanker(RankerConfig())
 
 # Wire alongside production fetching, extraction, and storage adapters:
@@ -115,16 +125,16 @@ No new dependencies were added. Uses only the Python standard library and existi
 
 - `ruff check .` — passed.
 - `ruff format --check .` — passed (`56 files already formatted`).
-- `python -m pytest -q` — `187 passed in 5.91s`.
+- `python -m pytest -q` — `200 passed in 5.32s`.
 - Offline evaluation harness (`benchmarks.evaluate`, `--profile balanced`, `--mode mixed`, synthetic Reedbank corpus, `estimate` tokenizer — **NOT an official benchmark score**):
   - Mock baseline: `10 passed, 3 failed` (`crew`, `revised-hours`, `duplicate-passages`); evidence `9/11`; facts `19/22`.
   - `HybridRanker` alone (`replace(mock_services(corpus), ranker=HybridRanker())`): **`12 passed, 1 failed`** (`duplicate-passages` only); evidence **`11/11`**; facts **`22/22`**; **0 regressions**.
-  - `ProductionDiscovery(local_corpus=corpus.candidates)` + `HybridRanker()`: `11 passed, 2 failed` (`duplicate-passages`, `concurrent-reopen`); evidence `10/11`; facts `20/22`. (`concurrent-reopen` has zero lexical overlap between its synthetic query and snippet-less title, so `LocalCorpusProvider` legitimately filters it out during lexical search.)
+  - `ProductionDiscovery(local_corpus=corpus.candidates)` + `HybridRanker()`: **`12 passed, 1 failed`** (`duplicate-passages` only); evidence **`11/11`**; facts **`22/22`**; **0 regressions**.
 
 ## Remaining blockers
 
 1. **Undocumented `source.search_url` protocol** — awaiting organizer confirmation before enabling live benchmark test-site search.
-2. **No working unauthenticated live public web search endpoint** from this environment (`DuckDuckGoHTMLProvider` is blocked by an HTTP `202` `anomaly-modal` bot challenge; `SearXNGProvider` requires a self-hosted or authorized reachable instance).
+2. **Live public web search smoke test pending** — `TavilyProvider` is implemented and tested offline, awaiting an authorized `TAVILY_API_KEY` (and confirmation that external providers are permitted by event rules). `DuckDuckGoHTMLProvider` is blocked by HTTP `202` `anomaly-modal`; `SearXNGProvider` requires a self-hosted or authorized reachable instance.
 3. **DNS-level SSRF protection** must live in the shared live HTTP transport/fetcher layer owned by the fetching workstream.
 4. **`duplicate-passages` failure** is in `papyrus/extraction/` (outside this PR's ownership).
 5. **Production integration** with the Codex agent's live fetcher, extractor, and storage modules has not yet been wired or end-to-end tested.
