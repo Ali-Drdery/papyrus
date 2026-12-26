@@ -1,0 +1,374 @@
+"""Optional free/local discovery providers.
+
+None of these providers accept `Account` objects, preventing accidental credential leakage
+to external public search services.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from typing import Protocol
+
+import httpx
+from bs4 import BeautifulSoup
+
+from papyrus.core.interfaces import Candidate, EngineFailure, SearchContext
+from papyrus.discovery.source import SourceConvention, parse_html_candidates, parse_json_candidates
+from papyrus.discovery.urls import (
+    append_query_params,
+    deduplicate_candidates,
+    is_valid_http_url,
+    normalize_date,
+)
+
+_TOKEN_RE = re.compile(r"[\w]+")
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "when",
+        "where",
+        "which",
+        "what",
+        "who",
+        "how",
+        "why",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "not",
+        "but",
+        "can",
+        "may",
+        "will",
+        "your",
+        "our",
+        "does",
+        "did",
+        "you",
+    }
+)
+
+
+def _stem_token(token: str) -> str:
+    """Tiny deterministic English suffix normalizer for local corpus recall."""
+    if len(token) < 4 or any(ch.isdigit() for ch in token):
+        return token
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith("sses"):
+        return token[:-2]
+    if token.endswith("ing") and len(token) > 5:
+        token = token[:-3]
+    elif token.endswith("ed") and len(token) > 4:
+        token = token[:-2]
+    elif token.endswith("es") and len(token) > 4 and token[-3] in "sxzho":
+        token = token[:-2]
+    elif token.endswith("s") and not token.endswith("ss"):
+        token = token[:-1]
+    if token.endswith("e") and len(token) > 4:
+        token = token[:-1]
+    return token
+
+
+class DiscoveryProvider(Protocol):
+    """Account-free candidate provider used only when no benchmark source is specified."""
+
+    @property
+    def name(self) -> str: ...
+
+    async def search(self, context: SearchContext) -> Sequence[Candidate]: ...
+
+
+class LocalCorpusProvider:
+    """Offline discovery over an explicitly supplied sequence of Candidate records."""
+
+    def __init__(
+        self,
+        candidates: Sequence[Candidate],
+        *,
+        provider_name: str = "local-corpus",
+        match_all: bool = False,
+        max_candidates: int = 50,
+    ) -> None:
+        self._candidates = tuple(candidates)
+        self._name = provider_name
+        self._match_all = match_all
+        self._max_candidates = max_candidates
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def search(self, context: SearchContext) -> list[Candidate]:
+        query = context.query.strip()
+        if not query:
+            return []
+        deduped = deduplicate_candidates(self._candidates)
+        if self._match_all:
+            return deduped[: self._max_candidates]
+        q_tokens = {
+            _stem_token(tok)
+            for tok in _TOKEN_RE.findall(query.casefold())
+            if len(tok) > 1 and tok not in _STOPWORDS
+        }
+        if not q_tokens:
+            q_tokens = {
+                _stem_token(tok) for tok in _TOKEN_RE.findall(query.casefold()) if len(tok) > 1
+            }
+        role_tokens = (
+            {
+                _stem_token(tok)
+                for tok in _TOKEN_RE.findall(context.role.casefold())
+                if len(tok) > 1 and tok not in _STOPWORDS
+            }
+            if context.role
+            else set()
+        )
+        search_terms = q_tokens | role_tokens
+        if not search_terms:
+            return []
+        matched: list[Candidate] = []
+        for item in deduped:
+            haystack = f"{item.title} {item.snippet} {item.url}".casefold()
+            h_tokens = {_stem_token(tok) for tok in _TOKEN_RE.findall(haystack)}
+            if h_tokens & search_terms:
+                matched.append(item)
+                if len(matched) >= self._max_candidates:
+                    break
+        return matched
+
+
+class SearXNGProvider:
+    """Optional free public/self-hosted SearXNG JSON provider (no API key required)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        provider_name: str = "searxng",
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 8.0,
+        max_candidates: int = 20,
+        max_response_bytes: int = 1024 * 1024,
+    ) -> None:
+        if not is_valid_http_url(base_url):
+            raise ValueError("Invalid SearXNG base URL")
+        self._base_url = base_url.rstrip("/")
+        self._name = provider_name
+        self._transport = transport
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._max_candidates = max_candidates
+        self._max_response_bytes = max_response_bytes
+        self._convention = SourceConvention(
+            method="GET",
+            query_param="q",
+            response_format="json",
+            json_items_path=("results",),
+            url_keys=("url",),
+            title_keys=("title",),
+            snippet_keys=("content", "snippet"),
+            date_keys=("publishedDate", "date"),
+            extra_params=(("format", "json"),),
+            max_candidates=max_candidates,
+            send_account_cookie=False,
+        )
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def search(self, context: SearchContext) -> list[Candidate]:
+        if not context.query.strip():
+            return []
+        search_endpoint = f"{self._base_url}/search"
+        target = append_query_params(search_endpoint, [("q", context.query), ("format", "json")])
+        raw = await _fetch_bytes(
+            target,
+            transport=self._transport,
+            client=self._client,
+            timeout_seconds=self._timeout_seconds,
+            max_response_bytes=self._max_response_bytes,
+        )
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, ValueError):
+            raise EngineFailure("internal") from None
+        return parse_json_candidates(payload, base_url=self._base_url, convention=self._convention)
+
+
+class DuckDuckGoHTMLProvider:
+    """Optional free public DuckDuckGo HTML search provider (no API key required).
+
+    Never attempts to bypass bot checks or CAPTCHAs; HTTP 403/429 or challenge pages raise
+    an error so callers can fall back cleanly or report unavailability.
+    """
+
+    def __init__(
+        self,
+        endpoint: str = "https://html.duckduckgo.com/html/",
+        *,
+        provider_name: str = "duckduckgo-html",
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 8.0,
+        max_candidates: int = 20,
+        max_response_bytes: int = 1024 * 1024,
+    ) -> None:
+        if not is_valid_http_url(endpoint):
+            raise ValueError("Invalid DuckDuckGo HTML endpoint")
+        self._endpoint = endpoint
+        self._name = provider_name
+        self._transport = transport
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._max_candidates = max_candidates
+        self._max_response_bytes = max_response_bytes
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def search(self, context: SearchContext) -> list[Candidate]:
+        if not context.query.strip():
+            return []
+        target = append_query_params(self._endpoint, [("q", context.query)])
+        raw = await _fetch_bytes(
+            target,
+            transport=self._transport,
+            client=self._client,
+            timeout_seconds=self._timeout_seconds,
+            max_response_bytes=self._max_response_bytes,
+        )
+        html = raw.decode("utf-8", errors="replace")
+        soup = BeautifulSoup(html, "html.parser")
+        candidates: list[Candidate] = []
+        for block in soup.select(".result"):
+            link = block.select_one("a.result__a")
+            if link is None:
+                continue
+            href = link.get("href")
+            if not isinstance(href, str) or not is_valid_http_url(href.strip()):
+                continue
+            title = link.get_text(" ", strip=True) or href.strip()
+            snippet_el = block.select_one(".result__snippet")
+            snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
+            date_el = block.select_one("time")
+            raw_date = date_el.get("datetime") if date_el else None
+            candidates.append(
+                Candidate(
+                    url=href.strip(),
+                    title=title,
+                    snippet=snippet,
+                    date=normalize_date(raw_date if isinstance(raw_date, str) else None),
+                )
+            )
+            if len(candidates) >= self._max_candidates:
+                break
+        return deduplicate_candidates(candidates)
+
+
+class ConfiguredPublicSearchProvider:
+    """Generic configurable HTTP provider for any free/public search endpoint."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        convention: SourceConvention,
+        *,
+        provider_name: str = "configured-public",
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 8.0,
+        max_response_bytes: int = 1024 * 1024,
+    ) -> None:
+        if not is_valid_http_url(endpoint):
+            raise ValueError("Invalid public search endpoint")
+        self._endpoint = endpoint
+        self._convention = convention
+        self._name = provider_name
+        self._transport = transport
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._max_response_bytes = max_response_bytes
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def search(self, context: SearchContext) -> list[Candidate]:
+        if not context.query.strip():
+            return []
+        params = [*self._convention.extra_params, (self._convention.query_param, context.query)]
+        if self._convention.role_param and context.role:
+            params.append((self._convention.role_param, context.role))
+        target = append_query_params(self._endpoint, params)
+        raw = await _fetch_bytes(
+            target,
+            headers=dict(self._convention.extra_headers),
+            transport=self._transport,
+            client=self._client,
+            timeout_seconds=self._timeout_seconds,
+            max_response_bytes=self._max_response_bytes,
+        )
+        if self._convention.response_format == "json":
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="strict"))
+            except (UnicodeDecodeError, ValueError):
+                raise EngineFailure("internal") from None
+            return parse_json_candidates(
+                payload, base_url=self._endpoint, convention=self._convention
+            )
+        return parse_html_candidates(
+            raw.decode("utf-8", errors="replace"),
+            base_url=self._endpoint,
+            convention=self._convention,
+        )
+
+
+async def _fetch_bytes(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    transport: httpx.AsyncBaseTransport | None,
+    client: httpx.AsyncClient | None,
+    timeout_seconds: float,
+    max_response_bytes: int,
+) -> bytes:
+    async def _stream(active: httpx.AsyncClient) -> bytes:
+        async with active.stream("GET", url, headers=headers) as response:
+            if response.status_code in {401, 403, 429}:
+                raise EngineFailure("blocked")
+            if response.status_code >= 400 or response.is_redirect:
+                raise EngineFailure("internal")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > max_response_bytes:
+                    raise EngineFailure("internal")
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    if client is not None:
+        return await _stream(client)
+    async with httpx.AsyncClient(
+        transport=transport,
+        timeout=timeout_seconds,
+        follow_redirects=False,
+        trust_env=False,
+    ) as owned:
+        return await _stream(owned)
