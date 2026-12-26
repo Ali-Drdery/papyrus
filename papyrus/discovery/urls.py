@@ -6,6 +6,7 @@ import ipaddress
 import re
 from collections.abc import Iterable
 from datetime import date
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from papyrus.core.interfaces import Candidate
@@ -92,18 +93,23 @@ def deduplication_key(url: str) -> str:
 
 
 def normalize_date(raw: str | None) -> str | None:
-    """Parse an explicit ISO calendar date (YYYY-MM-DD); return None if absent or invalid."""
+    """Parse an explicit ISO (YYYY-MM-DD) or RFC 2822 date; return None if absent or invalid."""
     if not raw or not isinstance(raw, str):
         return None
-    match = _ISO_DATE_PREFIX.match(raw.strip())
-    if not match:
-        return None
-    candidate = match.group(1)
+    text = raw.strip()
+    match = _ISO_DATE_PREFIX.match(text)
+    if match:
+        candidate = match.group(1)
+        try:
+            date.fromisoformat(candidate)
+        except ValueError:
+            return None
+        return candidate
     try:
-        date.fromisoformat(candidate)
-    except ValueError:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
         return None
-    return candidate
+    return parsed.date().isoformat()
 
 
 def _candidate_richness(candidate: Candidate) -> tuple[int, int, int]:

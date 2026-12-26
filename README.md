@@ -27,35 +27,46 @@ ruff format --check .
 
 ### Production engine
 
-Export `PAPYRUS_SEARXNG_URL` with an authorized SearXNG base URL that supports
-JSON search. Omit the `/search` suffix. Start one foreground process.
+Choose one provider for source-free `/find` requests before starting the server.
+Startup rejects conflicting settings.
+
+- **Tavily** reads `TAVILY_API_KEY` from the process environment at startup.
+  Export it privately through your shell or secret manager. Blank values disable
+  Tavily. Keep the key out of command arguments, files and logs.
+- **SearXNG** uses `PAPYRUS_SEARXNG_URL`, an authorized base URL with JSON
+  search enabled. Omit the `/search` suffix.
+- **DuckDuckGo** requires the `--duckduckgo` flag and may block requests.
 
 ```bash
 python -m papyrus.api.live --port 8787
 ```
 
-For source-free queries, `--duckduckgo` explicitly opts into the public HTML
-provider instead of SearXNG. Use only one provider. DuckDuckGo may block requests.
+Public providers receive the source-free query text without account fields.
+A supplied `source.search_url` never falls back to public search. Its
+[request convention](docs/contracts.md#discovery-uncertainty) remains unverified.
 Without a provider, nonblank `/find` requests return `unsupported`. Direct
-`/inspect` and `/open` still work. A supplied `source.search_url` never falls back
-to public search. Its [request convention](docs/contracts.md#discovery-uncertainty)
-remains unverified.
+`/inspect` and `/open` still work.
 
 For JavaScript-only pages, install the optional extra with
 `python -m pip install -c constraints.txt -e ".[dev,browser]"`, run
 `python -m playwright install chromium` and add `--browser` to the startup command.
 
 For the [reviewed runner](benchmarks/runner.md#local-check), first confirm the
-provider works and stop the standalone server. From the repository root, use
-the reviewed script path and an exported SearXNG URL.
+provider works and stop the standalone server. With Tavily exported, use the
+reviewed script path from the repository root. Plain `env -i` clears the key.
+Keep the single quotes so GNU `env -S` copies it into the clean environment
+without the shell putting its value in the command arguments.
 
 ```bash
-env -i PATH="$PWD/.venv/bin:$PATH" MODE=check PORT=8787 \
-  PAPYRUS_SEARXNG_URL="${PAPYRUS_SEARXNG_URL:?Set an authorized SearXNG base URL}" \
+env -i -S 'TAVILY_API_KEY=${TAVILY_API_KEY}' \
+  PATH="$PWD/.venv/bin:$PATH" MODE=check PORT=8787 \
   ENGINE_CMD='exec .venv/bin/python -m papyrus.api.live --port "$PORT"' \
   QUERY="Python asyncio coroutines and tasks" BENCHMARK_URL=http://127.0.0.1:9 \
   bash "$HOME/Projects/papyrus-benchmark/run-benchmark.sh"
 ```
+
+For SearXNG, replace the single-quoted argument with
+`'PAPYRUS_SEARXNG_URL=${PAPYRUS_SEARXNG_URL}'`.
 
 To evaluate the same adapters offline, use the local corpus provider and
 synthetic HTTP transport. This command makes no external requests.

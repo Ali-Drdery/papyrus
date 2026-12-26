@@ -1,6 +1,7 @@
 """Loopback API integration using synthetic search results and offline HTTP transports."""
 
 import asyncio
+import json
 import sys
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
@@ -13,7 +14,7 @@ import pytest
 from benchmarks.adapters import client_for as app_client
 from papyrus.api.app import create_app
 from papyrus.api.live import live_services, main
-from papyrus.discovery import DiscoveryProvider, SearXNGProvider
+from papyrus.discovery import DiscoveryProvider, SearXNGProvider, TavilyProvider
 from papyrus.fetching.http import HttpFetcher
 
 pytestmark = pytest.mark.anyio
@@ -159,23 +160,88 @@ async def test_unverified_source_never_falls_back_to_public_search():
     assert calls == ["search.invalid"]
 
 
+async def test_tavily_receives_only_source_free_queries_and_no_account_fields():
+    requests = []
+
+    def search(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"results": [{"url": URL, "title": "Workshop labels"}]})
+
+    account = {
+        "username": "private-reader",
+        "password": "private-password",
+        "login_url": "https://private-site.invalid/login",
+        "cookie": "session=private-marker",
+    }
+    find = {**COMMON, "role": None, "freshness": None, "account": account}
+    provider = TavilyProvider("synthetic", transport=httpx.MockTransport(search))
+    async with production_client(offline_fetcher([]), provider) as client:
+        source = {"search_url": "https://private-site.invalid/search"}
+        refused = await client.post(
+            "/find", json={**find, "query": "private-query", "source": source}
+        )
+        assert refused.status_code == 422 and refused.json()["error"]["code"] == "unsupported"
+        assert not requests
+
+        found = await client.post("/find", json={**find, "query": "workshop labels"})
+        assert found.status_code == 200 and found.json()["results"][0]["url"] == URL
+
+    (request,) = requests
+    assert str(request.url) == TavilyProvider.DEFAULT_ENDPOINT
+    assert request.headers["authorization"] == "Bearer synthetic"
+    assert "cookie" not in request.headers
+    assert all("private-" not in value for value in request.headers.values())
+    assert json.loads(request.content)["query"] == "workshop labels"
+    assert b"private-" not in request.content
+
+
 @pytest.mark.parametrize(
-    ("arguments", "base_url", "port", "browser", "names"),
+    ("arguments", "base_url", "key", "port", "browser", "names"),
     [
-        ([], "", 8788, False, []),
-        (["--port", "8789", "--browser"], "https://search.invalid", 8789, True, ["searxng"]),
-        (["--duckduckgo"], "", 8788, False, ["duckduckgo-html"]),
+        ([], "", "", 8788, False, []),
+        ([], "", "synthetic", 8788, False, ["tavily"]),
+        (["--port", "8789", "--browser"], "https://search.invalid", " ", 8789, True, ["searxng"]),
+        (["--duckduckgo"], "", "", 8788, False, ["duckduckgo-html"]),
     ],
 )
 def test_production_cli_selects_only_the_requested_provider(
-    monkeypatch, arguments, base_url, port, browser, names
+    monkeypatch, capsys, arguments, base_url, key, port, browser, names
 ):
     launch = AsyncMock()
     monkeypatch.setattr("papyrus.api.live.serve", launch)
     monkeypatch.setenv("PORT", "8788")
     monkeypatch.setenv("PAPYRUS_SEARXNG_URL", base_url)
+    monkeypatch.setenv("TAVILY_API_KEY", key)
     monkeypatch.setattr(sys, "argv", ["papyrus.api.live", *arguments])
     main()
     launch.assert_awaited_once()
     assert launch.await_args.args == (port, browser)
     assert [provider.name for provider in launch.await_args.kwargs["providers"]] == names
+    output = capsys.readouterr()
+    assert ("No search provider configured" in output.out) == (not names)
+    assert "synthetic" not in output.out + output.err
+
+
+@pytest.mark.parametrize(
+    ("arguments", "base_url", "key"),
+    [
+        ([], "https://search.invalid", "synthetic"),
+        (["--duckduckgo"], "", "synthetic"),
+        (["--duckduckgo"], "https://search.invalid", ""),
+        ([], "", "synthetic\ninvalid"),
+    ],
+)
+def test_production_cli_rejects_conflicts_and_invalid_keys(
+    monkeypatch, capsys, arguments, base_url, key
+):
+    launch = AsyncMock()
+    monkeypatch.setattr("papyrus.api.live.serve", launch)
+    monkeypatch.setenv("PAPYRUS_SEARXNG_URL", base_url)
+    monkeypatch.setenv("TAVILY_API_KEY", key)
+    monkeypatch.setattr(sys, "argv", ["papyrus.api.live", *arguments])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    launch.assert_not_called()
+    output = capsys.readouterr()
+    assert "synthetic" not in output.out + output.err

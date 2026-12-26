@@ -1,6 +1,6 @@
 """Run the production engine on loopback.
 
-Set PAPYRUS_SEARXNG_URL to an authorized SearXNG base URL or opt in to DuckDuckGo.
+For source-free search, set TAVILY_API_KEY or PAPYRUS_SEARXNG_URL, or use --duckduckgo.
 """
 
 import argparse
@@ -18,6 +18,7 @@ from papyrus.discovery import (
     DuckDuckGoHTMLProvider,
     ProductionDiscovery,
     SearXNGProvider,
+    TavilyProvider,
 )
 from papyrus.extraction.evidence import EvidenceExtractor
 from papyrus.fetching.browser import BrowserRenderer
@@ -63,17 +64,23 @@ def main() -> None:
         parser.error("--port must be between 1 and 65535")
 
     providers: list[DiscoveryProvider] = []
+    try:
+        tavily = TavilyProvider.from_env()
+    except ValueError:
+        parser.error("invalid TAVILY_API_KEY")
+    if tavily is not None:
+        providers.append(tavily)
     base_url = os.environ.get("PAPYRUS_SEARXNG_URL")
-    if base_url and options.duckduckgo:
-        parser.error("choose either PAPYRUS_SEARXNG_URL or --duckduckgo")
     if base_url:
         try:
             providers.append(SearXNGProvider(base_url))
         except ValueError:
             parser.error("invalid PAPYRUS_SEARXNG_URL")
-    elif options.duckduckgo:
+    if options.duckduckgo:
         providers.append(DuckDuckGoHTMLProvider())
-    else:
+    if len(providers) > 1:
+        parser.error("choose only one of TAVILY_API_KEY, PAPYRUS_SEARXNG_URL or --duckduckgo")
+    if not providers:
         print("No search provider configured. Nonblank /find requests are unsupported.", flush=True)
     asyncio.run(serve(options.port, options.browser, providers=providers))
 
