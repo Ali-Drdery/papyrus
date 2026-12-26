@@ -10,6 +10,7 @@ import json
 import re
 from collections.abc import Sequence
 from typing import Protocol
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -19,6 +20,7 @@ from papyrus.discovery.source import SourceConvention, parse_html_candidates, pa
 from papyrus.discovery.urls import (
     append_query_params,
     deduplicate_candidates,
+    is_unsafe_ip_literal,
     is_valid_http_url,
     normalize_date,
 )
@@ -163,9 +165,12 @@ class SearXNGProvider:
         timeout_seconds: float = 8.0,
         max_candidates: int = 20,
         max_response_bytes: int = 1024 * 1024,
+        allow_private_hosts: bool = True,
     ) -> None:
         if not is_valid_http_url(base_url):
             raise ValueError("Invalid SearXNG base URL")
+        if is_unsafe_ip_literal(base_url, allow_private_hosts=allow_private_hosts):
+            raise ValueError("Disallowed SearXNG base URL host")
         self._base_url = base_url.rstrip("/")
         self._name = provider_name
         self._transport = transport
@@ -210,11 +215,32 @@ class SearXNGProvider:
         return parse_json_candidates(payload, base_url=self._base_url, convention=self._convention)
 
 
+def _unwrap_ddg_url(href: str) -> str | None:
+    """Decode DuckDuckGo //duckduckgo.com/l/?uddg=... redirect links without making I/O."""
+    cleaned = href.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("//"):
+        cleaned = f"https:{cleaned}"
+    parts = urlsplit(cleaned)
+    if parts.hostname and parts.hostname.lower().endswith("duckduckgo.com") and parts.path == "/l/":
+        uddg = parse_qs(parts.query).get("uddg")
+        if uddg and is_valid_http_url(uddg[0]):
+            return uddg[0]
+        return None
+    return cleaned if is_valid_http_url(cleaned) else None
+
+
+def _is_ddg_challenge(html: str) -> bool:
+    low = html.lower()
+    return "anomaly-modal" in low or "challenge-form" in low or "cc=botnet" in low
+
+
 class DuckDuckGoHTMLProvider:
     """Optional free public DuckDuckGo HTML search provider (no API key required).
 
-    Never attempts to bypass bot checks or CAPTCHAs; HTTP 403/429 or challenge pages raise
-    an error so callers can fall back cleanly or report unavailability.
+    Never attempts to bypass bot checks or CAPTCHAs; HTTP 202/403/429 or challenge pages raise
+    `EngineFailure("blocked")` so callers can fall back cleanly or report unavailability.
     """
 
     def __init__(
@@ -227,9 +253,12 @@ class DuckDuckGoHTMLProvider:
         timeout_seconds: float = 8.0,
         max_candidates: int = 20,
         max_response_bytes: int = 1024 * 1024,
+        allow_private_hosts: bool = False,
     ) -> None:
         if not is_valid_http_url(endpoint):
             raise ValueError("Invalid DuckDuckGo HTML endpoint")
+        if is_unsafe_ip_literal(endpoint, allow_private_hosts=allow_private_hosts):
+            raise ValueError("Disallowed DuckDuckGo HTML endpoint host")
         self._endpoint = endpoint
         self._name = provider_name
         self._transport = transport
@@ -252,8 +281,11 @@ class DuckDuckGoHTMLProvider:
             client=self._client,
             timeout_seconds=self._timeout_seconds,
             max_response_bytes=self._max_response_bytes,
+            block_statuses=frozenset({202, 401, 403, 429}),
         )
         html = raw.decode("utf-8", errors="replace")
+        if _is_ddg_challenge(html):
+            raise EngineFailure("blocked")
         soup = BeautifulSoup(html, "html.parser")
         candidates: list[Candidate] = []
         for block in soup.select(".result"):
@@ -261,16 +293,19 @@ class DuckDuckGoHTMLProvider:
             if link is None:
                 continue
             href = link.get("href")
-            if not isinstance(href, str) or not is_valid_http_url(href.strip()):
+            if not isinstance(href, str):
                 continue
-            title = link.get_text(" ", strip=True) or href.strip()
+            resolved = _unwrap_ddg_url(href)
+            if resolved is None:
+                continue
+            title = link.get_text(" ", strip=True) or resolved
             snippet_el = block.select_one(".result__snippet")
             snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
             date_el = block.select_one("time")
             raw_date = date_el.get("datetime") if date_el else None
             candidates.append(
                 Candidate(
-                    url=href.strip(),
+                    url=resolved,
                     title=title,
                     snippet=snippet,
                     date=normalize_date(raw_date if isinstance(raw_date, str) else None),
@@ -294,9 +329,12 @@ class ConfiguredPublicSearchProvider:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 8.0,
         max_response_bytes: int = 1024 * 1024,
+        allow_private_hosts: bool = False,
     ) -> None:
         if not is_valid_http_url(endpoint):
             raise ValueError("Invalid public search endpoint")
+        if is_unsafe_ip_literal(endpoint, allow_private_hosts=allow_private_hosts):
+            raise ValueError("Disallowed public search endpoint host")
         self._endpoint = endpoint
         self._convention = convention
         self._name = provider_name
@@ -347,10 +385,11 @@ async def _fetch_bytes(
     client: httpx.AsyncClient | None,
     timeout_seconds: float,
     max_response_bytes: int,
+    block_statuses: frozenset[int] = frozenset({401, 403, 429}),
 ) -> bytes:
     async def _stream(active: httpx.AsyncClient) -> bytes:
-        async with active.stream("GET", url, headers=headers) as response:
-            if response.status_code in {401, 403, 429}:
+        async with active.stream("GET", url, headers=headers, follow_redirects=False) as response:
+            if response.status_code in block_statuses:
                 raise EngineFailure("blocked")
             if response.status_code >= 400 or response.is_redirect:
                 raise EngineFailure("internal")

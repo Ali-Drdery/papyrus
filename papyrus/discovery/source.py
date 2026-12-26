@@ -26,6 +26,7 @@ from papyrus.discovery.urls import (
     account_headers_for_origin,
     append_query_params,
     deduplicate_candidates,
+    is_unsafe_ip_literal,
     is_valid_http_url,
     normalize_date,
     origin_of,
@@ -166,6 +167,7 @@ class ConfiguredSourceSearchAdapter:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10.0,
         max_response_bytes: int = 2 * 1024 * 1024,
+        allow_private_hosts: bool = True,
     ) -> None:
         self._by_url = dict(by_url) if by_url else {}
         self._by_origin = dict(by_origin) if by_origin else {}
@@ -174,6 +176,7 @@ class ConfiguredSourceSearchAdapter:
         self._client = client
         self._timeout_seconds = timeout_seconds
         self._max_response_bytes = max_response_bytes
+        self._allow_private_hosts = allow_private_hosts
 
     def resolve_convention(self, search_url: str) -> SourceConvention | None:
         if search_url in self._by_url:
@@ -211,10 +214,12 @@ class ConfiguredSourceSearchAdapter:
         params = self._build_params(context, convention)
         if convention.method == "GET":
             target = append_query_params(search_url, params)
-            stream_ctx = client.stream("GET", target, headers=headers)
+            stream_ctx = client.stream("GET", target, headers=headers, follow_redirects=False)
         else:
             body = dict(params)
-            stream_ctx = client.stream("POST", search_url, headers=headers, json=body)
+            stream_ctx = client.stream(
+                "POST", search_url, headers=headers, json=body, follow_redirects=False
+            )
 
         async with stream_ctx as response:
             if response.status_code in {401, 403}:
@@ -238,6 +243,8 @@ class ConfiguredSourceSearchAdapter:
     ) -> list[Candidate]:
         if not is_valid_http_url(search_url):
             raise EngineFailure("unsupported")
+        if is_unsafe_ip_literal(search_url, allow_private_hosts=self._allow_private_hosts):
+            raise EngineFailure("blocked")
         convention = self.resolve_convention(search_url)
         if convention is None:
             raise EngineFailure("unsupported")

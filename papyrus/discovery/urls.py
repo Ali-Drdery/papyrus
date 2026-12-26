@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterable
 from datetime import date
@@ -143,13 +144,38 @@ def deduplicate_candidates(candidates: Iterable[Candidate]) -> list[Candidate]:
     return [chosen[key] for key in order]
 
 
+def is_unsafe_ip_literal(value: str, *, allow_private_hosts: bool = False) -> bool:
+    """Return True if URL host is an IP literal targeting metadata or disallowed non-public space.
+
+    Note: this checks IP literals only (no DNS I/O). Live deployments must also validate
+    DNS-resolved destination addresses before opening sockets (see docs/discovery-ranking.md).
+    """
+    try:
+        host = urlsplit(value).hostname
+    except ValueError:
+        return True
+    if not host:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return True
+    if addr.is_reserved:
+        return True
+    if not allow_private_hosts and (addr.is_private or addr.is_loopback):
+        return True
+    return False
+
+
 def account_headers_for_origin(account: Account | None, target_url: str) -> dict[str, str]:
     """Return Cookie header only when target_url matches the account's login_url origin."""
     if account is None:
         return {}
     login_url = account.login_url.get_secret_value().strip()
     cookie = account.cookie.get_secret_value().strip()
-    if not cookie or not same_origin(login_url, target_url):
+    if not cookie or "\r" in cookie or "\n" in cookie or not same_origin(login_url, target_url):
         return {}
     return {"Cookie": cookie}
 

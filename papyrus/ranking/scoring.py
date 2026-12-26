@@ -248,6 +248,7 @@ class RankerConfig:
     bonus_complementary_coverage: float = 1.15
     near_duplicate_jaccard: float = 0.80
     require_query_match: bool = True
+    preserve_unverified_snippetless: bool = True
     drop_spam_above: float | None = None
     reference_date: date | None = None
     authority_domains: Mapping[str, float] = field(default_factory=dict)
@@ -774,6 +775,50 @@ def score_candidates(
             best_by_key[key] = (order_key, ranked, matched_query_terms, sig_tokens)
 
     if not best_by_key:
+        if (
+            cfg.preserve_unverified_snippetless
+            and len(valid_records) == 1
+            and not valid_records[0][0].snippet.strip()
+        ):
+            sole_item, sole_key, sole_host, sole_date, _, _, _ = valid_records[0]
+            raw_title_tokens = tokenize(sole_item.title, remove_stopwords=False, stem=False)
+            spam_penalty = _spam_score(sole_item, sole_host, raw_title_tokens, cfg)
+            if spam_penalty < 0.8 and (
+                cfg.drop_spam_above is None or spam_penalty < cfg.drop_spam_above
+            ):
+                authority = _authority_score(sole_host, cfg)
+                trust = round(min(0.25, max(0.0, 0.25 * authority + 0.05)), 4)
+                why = "Unverified candidate; no snippet available to confirm lexical match."
+                breakdown = SignalBreakdown(
+                    bm25=0.0,
+                    phrase=0.0,
+                    title_overlap=0.0,
+                    authority=round(authority, 6),
+                    primary=0.0,
+                    freshness=0.0,
+                    role=0.0,
+                    coverage_bonus=0.0,
+                    spam_penalty=round(spam_penalty, 6),
+                    duplicate_penalty=0.0,
+                    superseded_penalty=0.0,
+                    total=0.0,
+                    trust=trust,
+                    reasons=("unverified snippet-less candidate",),
+                )
+                return [
+                    RankedCandidate(
+                        candidate=sole_item,
+                        norm_url_key=sole_key,
+                        breakdown=breakdown,
+                        result=FindResult(
+                            url=sole_item.url,
+                            title=sole_item.title,
+                            date=sole_date,
+                            trust=trust,
+                            why=why,
+                        ),
+                    )
+                ]
         return []
 
     # Greedy deterministic MMR-style selection for diversity & multi-hop coverage.

@@ -283,3 +283,35 @@ async def test_max_results_limit_and_wire_schema_compliance():
         assert isinstance(item, FindResult)
         assert len(item.why) <= 300
         assert 0.0 <= item.trust <= 1.0
+
+
+async def test_sole_snippetless_candidate_preserved_without_breaking_no_match():
+    ranker = HybridRanker()
+    sole_no_snippet = [Candidate("https://archive.invalid/imprint", "Binding guild imprint")]
+    query = "Read the inscription again after a second inspection."
+
+    kept = await ranker.rank(_ctx(query), sole_no_snippet)
+    assert len(kept) == 1
+    assert kept[0].url == "https://archive.invalid/imprint"
+    assert kept[0].trust <= 0.25
+    assert "no snippet" in kept[0].why.lower()
+
+    # Explicitly disabling the fallback filters it out again.
+    strict = HybridRanker(RankerConfig(preserve_unverified_snippetless=False))
+    assert await strict.rank(_ctx(query), sole_no_snippet) == []
+
+    # Sole candidate WITH a snippet proving it is unrelated must still return [].
+    sole_with_snippet = [
+        Candidate("https://archive.invalid/menu", "Cafeteria Menu", "Soup and bread served daily.")
+    ]
+    assert await ranker.rank(_ctx("lunar iceboat register"), sole_with_snippet) == []
+
+    # Multiple snippet-less unrelated candidates must still return [].
+    multi_no_snippet = [
+        Candidate("https://archive.invalid/a", "Cafeteria Menu"),
+        Candidate("https://archive.invalid/b", "Parking Passes"),
+    ]
+    assert await ranker.rank(_ctx("lunar iceboat register"), multi_no_snippet) == []
+
+    # Empty corpus always returns [].
+    assert await ranker.rank(_ctx("lunar iceboat register"), []) == []

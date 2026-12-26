@@ -22,6 +22,7 @@ from papyrus.discovery import (
     deduplicate_candidates,
     deduplication_key,
     extract_followup_terms,
+    is_unsafe_ip_literal,
     normalize_date,
     origin_of,
     same_origin,
@@ -423,3 +424,105 @@ async def test_fastapi_find_integration_with_production_adapters():
     assert res.status_code == 200
     body = res.json()
     assert body["results"][0]["url"] == "https://docs.example.org/crew"
+
+
+def test_ssrf_ip_literal_guard_and_cookie_crlf_rejection():
+    assert is_unsafe_ip_literal("http://169.254.169.254/latest/meta-data/")
+    assert is_unsafe_ip_literal(
+        "http://169.254.169.254/latest/meta-data/", allow_private_hosts=True
+    )
+    assert is_unsafe_ip_literal("http://127.0.0.1:8080/search", allow_private_hosts=False)
+    assert not is_unsafe_ip_literal("http://127.0.0.1:8080/search", allow_private_hosts=True)
+    assert is_unsafe_ip_literal("http://10.0.0.5/search", allow_private_hosts=False)
+    assert is_unsafe_ip_literal("http://[::1]:8080/search", allow_private_hosts=False)
+    assert not is_unsafe_ip_literal("https://docs.example.org/search", allow_private_hosts=False)
+
+    evil_cookie = Account(
+        username=SecretStr("u"),
+        password=SecretStr("p"),
+        login_url=SecretStr("https://vault.invalid/login"),
+        cookie=SecretStr("session=ok\r\nX-Injected: evil"),
+    )
+    assert account_headers_for_origin(evil_cookie, "https://vault.invalid/search") == {}
+
+
+async def test_source_adapter_blocks_metadata_and_overrides_client_redirects():
+    adapter = ConfiguredSourceSearchAdapter(
+        default_convention=SourceConvention(),
+        allow_private_hosts=True,
+        transport=httpx.MockTransport(lambda req: pytest.fail("Should not send request")),
+    )
+    with pytest.raises(EngineFailure) as exc:
+        await adapter.search(
+            "http://169.254.169.254/latest/meta-data/", _ctx("secret"), account=None
+        )
+    assert exc.value.code == "blocked"
+
+    seen: list[str] = []
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(302, headers={"Location": "https://attacker.invalid/steal"})
+
+    unsafe_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(redirect_handler), follow_redirects=True
+    )
+    async with unsafe_client:
+        redir_adapter = ConfiguredSourceSearchAdapter(
+            default_convention=SourceConvention(),
+            client=unsafe_client,
+        )
+        with pytest.raises(EngineFailure) as exc2:
+            await redir_adapter.search(
+                "https://vault.invalid/search",
+                _ctx("query"),
+                account=_make_account("https://vault.invalid/login"),
+            )
+    assert exc2.value.code == "internal"
+    assert len(seen) == 1  # Redirect target was never requested.
+
+
+async def test_ddg_provider_blocks_challenge_and_unwraps_uddg_links():
+    def challenge_202(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            202,
+            headers={"Content-Type": "text/html"},
+            text="<div class='anomaly-modal'>Bot check</div>",
+        )
+
+    def challenge_200(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<form id='challenge-form'>Verify</form>",
+        )
+
+    for handler in (challenge_202, challenge_200):
+        provider = DuckDuckGoHTMLProvider(
+            "https://ddg.invalid/html/", transport=httpx.MockTransport(handler)
+        )
+        with pytest.raises(EngineFailure) as exc:
+            await provider.search(_ctx("python httpx"))
+        assert exc.value.code == "blocked"
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        html = """
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fref">
+            Example Reference
+          </a>
+          <div class="result__snippet">Official docs snippet.</div>
+        </div>
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=javascript%3Aalert(1)">Bad</a>
+        </div>
+        """
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
+
+    ok_provider = DuckDuckGoHTMLProvider(
+        "https://ddg.invalid/html/", transport=httpx.MockTransport(ok_handler)
+    )
+    items = await ok_provider.search(_ctx("example ref"))
+    assert len(items) == 1
+    assert items[0].url == "https://docs.example.org/ref"
+    assert items[0].snippet == "Official docs snippet."
