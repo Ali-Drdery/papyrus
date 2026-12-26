@@ -1,0 +1,45 @@
+# Local environments and build output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage*
+htmlcov/
+
+# Local configuration, credentials and browser state
+.env
+.env.*
+!.env.example
+.aws/
+.agents/
+.codex/
+*.key
+*.pem
+*.har
+cookies*.txt
+cookies*.json
+storage-state*.json
+playwright/.auth/
+auth.json
+
+# Working data, private run handles and downloaded runner
+*.sqlite*
+*.db
+*.log
+.cache/
+run-benchmark.sh
+benchmarks/runs/
+benchmarks/private/
+*-run-log.csv
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
