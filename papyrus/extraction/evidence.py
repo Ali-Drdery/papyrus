@@ -42,7 +42,11 @@ _STOP = frozenset(
     "which while who why will with within without would yes you your".split()
 )
 _TERM = re.compile(r"[^\W_]+(?:[.:,]\d+)*")
-_IDENTIFIER = re.compile(r"\w+(?:[.\-/]\w+)+")
+_IDENTIFIER = re.compile(r"\b\w+(?:(?:::|[.\-/])\w+)+\b")
+_PROPERTY = re.compile(r"([\w.]+)\.(\w+)¶?")
+_CODE_NAME = re.compile(r"\b(?:[A-Z][A-Z0-9]+|[a-z]\w*[A-Z]\w*|[A-Za-z]\w*_\w+)\b")
+_RELEASE = re.compile(r"\b[vV]?\d+\.\d+(?:\.\d+)*\b")
+_NEGATION = frozenset({"no", "not", "without", "never"})
 _FOOTNOTE = re.compile(r"\s+(?:\(\d{1,2}\)|\[\d{1,2}\])$")
 
 
@@ -97,7 +101,11 @@ def _terms(text: str) -> set[str]:
 
 
 def _sequence(text: str) -> list[str]:
-    return [_stem(term) for term in _TERM.findall(text.casefold()) if term not in _STOP]
+    return [
+        _stem(term)
+        for term in _TERM.findall(text.casefold())
+        if term not in _STOP or term in _NEGATION
+    ]
 
 
 @dataclass(slots=True)
@@ -123,6 +131,8 @@ def _rank(matches: list[_Match], query: str) -> list[_Match]:
     # A named method or directive in a heading is stronger than the same words
     # scattered through an example. Keep versions and punctuation intact.
     identifiers = set(_IDENTIFIER.findall(query.casefold()))
+    symbols = set(_CODE_NAME.findall(query))
+    definition_bonus = math.fsum(weights.values()) / 2
     literals = set(_TERM.findall(query))
     words = _sequence(query)
     pairs = set(pairwise(words))
@@ -131,8 +141,20 @@ def _rank(matches: list[_Match], query: str) -> list[_Match]:
         passage = item.passage
         score = sum((2 if t in item.body_hits else 1) * weights[t] for t in sorted(item.hits))
         title_terms = item.hits.intersection(_terms(passage.title + " " + passage.prefix))
-        score += 1.25 * sum(weights[t] for t in title_terms)
+        score += 1.25 * math.fsum(weights[t] for t in title_terms)
         score += 6 * len(identifiers.intersection(_IDENTIFIER.findall(passage.title.casefold())))
+        # A short, exactly named definition with matching explanatory text is
+        # more useful than an index, example or changelog mentioning the name.
+        if symbols and item.body_hits:
+            if passage.title.strip(" ¶§") in symbols:
+                score += definition_bonus
+            mentioned = symbols.intersection(_CODE_NAME.findall(passage.text))
+            # An explicit release and the requested feature must occur in the
+            # same text. A page-wide version banner is weak evidence of a change.
+            if mentioned and "version" in item.body_hits and _RELEASE.search(passage.text):
+                score += weights["version"] + math.fsum(
+                    weights[t] for t in _terms(" ".join(mentioned)) & item.body_hits
+                )
         # Cover adjacent words such as period + end date, without combining
         # unrelated cells into one phrase.
         text = passage.prefix + "\n" + passage.text
@@ -215,26 +237,62 @@ class EvidenceExtractor:
         return await asyncio.to_thread(self._select, page, query, token_budget)
 
     def _sections(self, source: list[Passage], query: str, budget: int) -> Iterator[Passage]:
-        """Keep the definition and explanation of a requested identifier together if possible."""
+        """Keep a requested definition and its conditions in a self-contained passage."""
         named = set(_IDENTIFIER.findall(query.casefold()))
-        for title, group in groupby(source, key=lambda p: p.title):
+        terms = _terms(query)
+        for (_, title), group in groupby(source, key=lambda p: (p.section, p.title)):
             parts = list(group)
+            label = _terms(title)
+            specific = len(label) >= 2 or bool(_CODE_NAME.search(title))
+            requested = named.intersection(_IDENTIFIER.findall(title.casefold())) or (
+                specific and label and label <= terms
+            )
             if (
                 len(parts) > 1
-                and named.intersection(_IDENTIFIER.findall(title.casefold()))
-                and all(p.kind == "section" and p.prefix == title for p in parts)
+                and requested
+                and all(p.kind == "section" and p.prefix in {"", title} for p in parts)
             ):
                 text = "\n".join(s for p in parts for s in (p.text, p.suffix) if s)
                 section = Passage(title, text, prefix=title, splittable=False)
                 if self._count(section.content) <= budget:
                     yield section
                     continue
+            if specific and label & terms:
+                for p in parts:
+                    if p.kind == "section" and not p.prefix:
+                        p.prefix = title
+            yield from parts
+
+    def _properties(
+        self, sections: Iterator[Passage], terms: set[str], budget: int
+    ) -> Iterator[Passage]:
+        """Keep adjacent, explicitly requested properties of the same object together."""
+
+        def owner(p: Passage) -> str | None:
+            if p.kind != "section" or not (match := _PROPERTY.fullmatch(p.title)):
+                return None
+            field = match[2].casefold()
+            expanded = {"min": "minimum", "max": "maximum"}.get(field, field)
+            if {_stem(field), _stem(expanded)} & terms and _terms(match[1]) & terms:
+                return match[1]
+            return None
+
+        for key, group in groupby(sections, key=owner):
+            if not key:
+                yield from group
+                continue
+            parts = list(group)
+            if len(parts) > 1 and len({p.title for p in parts}) == len(parts):
+                content = "\n".join(p.content for p in parts)
+                if self._count(content) <= budget:
+                    yield Passage("\n".join(p.title for p in parts), content, splittable=False)
+                    continue
             yield from parts
 
     def _match(self, passage: Passage, terms: set[str]) -> _Match | None:
         body = terms.intersection(_terms(passage.text))
         notes = terms.intersection(_terms(passage.suffix))
-        if passage.kind != "table":
+        if passage.kind != "table" or passage.definition:
             body |= notes
         hits = body | notes | terms.intersection(_terms(passage.title + " " + passage.prefix))
         if terms and not hits:
@@ -268,7 +326,7 @@ class EvidenceExtractor:
         source, injection = passages(page)
         terms = _terms(query)
         warnings = (_INJECTION,) if injection else ()
-        sections = self._sections(source, query, budget)
+        sections = self._properties(self._sections(source, query, budget), terms, budget)
         whole = [match for p in sections if (match := self._match(p, terms))]
         fallback = False
         if not whole and terms and len(source) > 1:
