@@ -139,3 +139,32 @@ def test_freshness_and_role_still_apply_with_first_party_host_signal():
         ctx, [other, stale, current], RankerConfig(reference_date=date(2026, 4, 8))
     )
     assert results[0].candidate == current
+
+
+def test_decimal_measurements_are_not_treated_as_document_versions():
+    from papyrus.discovery.intent import Targets
+
+    for query in (
+        "What is the capacity at 3.5 kg?",
+        "Which timeout applies to 2.75 ms packets?",
+        "What share is 10.5% of the total?",
+    ):
+        assert Targets.parse(query).versions == frozenset()
+    assert Targets.parse("Willow v2.9 manual").versions == frozenset({"2.9"})
+
+
+def test_decimal_measurement_query_does_not_prefer_version_number():
+    query = "What does the manual say about 3.5 kg capacity?"
+    good = Candidate(
+        "https://docs.gear.invalid/capacity",
+        "Capacity guide",
+        "Capacity is 3.5 kg for the standard case.",
+    )
+    bad = Candidate(
+        "https://docs.gear.invalid/3.5-release",
+        "Version 3.5 release notes",
+        "Capacity changes in this release.",
+    )
+    for candidates in ((bad, good), (good, bad)):
+        results = score_candidates(SearchContext(query, None, None), candidates)
+        assert results[0].candidate == good

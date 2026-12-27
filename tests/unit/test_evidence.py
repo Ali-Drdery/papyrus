@@ -477,3 +477,33 @@ async def test_headerless_table_ignores_spacer_rows_when_split():
     (item,) = result.slices
     assert item.content == item.outline.title == "Limit 1.2 mg"
     assert item.outline.tokens == 3 and result.warnings[0].code == "partial"
+
+
+async def test_morphological_variants_match_paraphrased_query():
+    page = replace(
+        SOURCE,
+        body=(
+            "<h2>Loan duration</h2><p>Silver proofs may be borrowed for 48 hours. "
+            "Renewal is not permitted.</p>"
+        ),
+    )
+    result = await EvidenceExtractor().extract(
+        page,
+        query="How long can silver proofs be borrowed and can they be renewed?",
+        token_budget=128,
+    )
+    (item,) = result.slices
+    assert "48 hours" in item.content and "Renewal is not permitted." in item.content
+
+
+async def test_substantial_page_without_lexical_overlap_returns_structural_outline():
+    irrelevant = "".join(
+        f"<h2>Storage bay {i}</h2><p>Crate {i} remains dry and sealed in its bay.</p>"
+        for i in range(20)
+    )
+    page = replace(SOURCE, body=irrelevant)
+    result = await EvidenceExtractor(count_tokens=count_words).extract(
+        page, query="unrelated xyzzy", token_budget=64
+    )
+    assert result.slices
+    assert all(item.content.strip() for item in result.slices)

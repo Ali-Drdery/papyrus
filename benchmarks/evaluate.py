@@ -9,6 +9,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 from benchmarks.adapters import Corpus, Factory, client_for, has_mocks, mock_services
 from benchmarks.exchange import Exchange
@@ -43,6 +44,7 @@ async def evaluate(
     repeats: int = 1,
     loopback: bool = False,
     renderer: bool = False,
+    opening: Literal["first", "all"] = "all",
 ) -> Run:
     """Pass a trusted offline factory to test replacements, one fresh service set per case."""
     if (mode == "mock") != (factory is None):
@@ -66,7 +68,7 @@ async def evaluate(
                 raise ValueError("Production mode cannot use the fixture services")
             try:
                 async with client_for(create_app(services, settings), loopback) as client:
-                    trials.append(await Exchange(client).run(case, counter))
+                    trials.append(await Exchange(client, opening=opening).run(case, counter))
             finally:
                 if close := getattr(services.fetcher, "aclose", None):
                     await close()
@@ -84,6 +86,7 @@ async def evaluate(
         repeats=repeats,
         pending=pending,
         trials=tuple(trials),
+        opening=opening,
     )
 
 
@@ -107,6 +110,12 @@ def main() -> int:
     parser.add_argument("--mode", choices=["mock", "mixed", "production"], default="mock")
     parser.add_argument("--factory", help="Trusted offline service factory as module:function")
     parser.add_argument("--renderer", action="store_true", help="Enable the pending browser case")
+    parser.add_argument(
+        "--opening",
+        choices=["first", "all"],
+        default="all",
+        help="open every advertised slice (default full coverage) or only the first slice",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit 1 if any active case fails")
     args = parser.parse_args()
     directory = args.output or ROOT / "benchmarks/runs" / datetime.now(UTC).strftime(
@@ -140,6 +149,7 @@ def main() -> int:
                     repeats=args.repeats,
                     loopback=args.loopback,
                     renderer=args.renderer,
+                    opening=args.opening,
                 )
             )
             for profile in profiles

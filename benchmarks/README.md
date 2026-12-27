@@ -68,9 +68,11 @@ until the organizers specify their tokenizer.
 
 The [Reedbank inputs](fixtures/pages.py) and [reviewed labels](fixtures/cases.py)
 are original. Expected sources and supporting phrases are fixed before running
-the engine. The evaluator follows result order, inspects the first hit (two
-for the linked seal and drawer) and opens every advertised slice. It never
-chooses a slice using an answer key. Role cases repeat find to check ordering.
+the engine. The evaluator follows result order and inspects the first hit (two for the
+linked seal and drawer). By default it opens every advertised slice to measure
+complete evidence coverage; pass `--opening first` to open only each document's
+first advertised slice and measure first-slice/selective opening and its token
+and latency cost separately. It never chooses a slice using an answer key. Role cases repeat find to check ordering.
 The storage case inspects again, then reopens the original ID twice concurrently.
 Every call counts. Each trial gets a fresh service set and store.
 
@@ -143,3 +145,18 @@ Both should pass on the shared foundation. Neither tests retrieval quality.
 See [runner review and run tracking](runner.md) for the source digest, updated
 public counts, future operator procedures and the private ledger. Live runs are
 outside this development phase.
+
+
+## Sanitized production diagnostic
+
+When `TAVILY_API_KEY` is available, run the same production adapter path over
+`/find -> /inspect -> /open` without printing the key, query, page text, cookies
+or full URLs:
+
+```bash
+python -m benchmarks.diagnose --query "your public query" --depth 1
+```
+
+Use `--url` for direct inspection or `--source` for an explicit site search URL.
+The output reports stage status, candidate/slice counts, warnings and per-call
+milliseconds only. Never pass secrets as command-line arguments.

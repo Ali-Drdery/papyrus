@@ -1,3 +1,5 @@
-# The original HTTP and browser modules are checked in with CRLF line endings.
+# The original HTTP, content and browser modules and fetching tests use CRLF line endings.
 papyrus/fetching/http.py whitespace=cr-at-eol
 papyrus/fetching/browser.py whitespace=cr-at-eol
+papyrus/fetching/content.py whitespace=cr-at-eol
+tests/unit/test_fetching.py whitespace=cr-at-eol

@@ -31,9 +31,15 @@ from papyrus.extraction.tables import YEAR, first_column
 _INJECTION = EngineWarning(code="injection", detail="Untrusted page instructions were excluded.")
 _PARTIAL = EngineWarning(code="partial", detail="Some complete passages exceeded the limits.")
 _STOP = frozenset(
-    "a about an and are as at be by can could did do does for from give how i in is it its me of "
-    "on or please show tell that the their this to was were what when where which who why will "
-    "with would you".split()
+    "a about above according after again against all also am an and any are as at be because been "
+    "before being below between both but by can could did do does doing done down during each few "
+    "find for found from further generally get gets give got had has have having here how however "
+    "i if in include included includes including into is it its just know least long made make "
+    "makes many may me might more most much must need needs no not of off often on once one only "
+    "or other our out over own per please same show should since so some such tell than that the "
+    "their them then there these they thing things this those through to too typically under "
+    "unless until up us use used uses using via want was way ways we were what when where whether "
+    "which while who why will with within without would yes you your".split()
 )
 _TERM = re.compile(r"[^\W_]+(?:[.:,]\d+)*")
 _IDENTIFIER = re.compile(r"\w+(?:[.\-/]\w+)+")
@@ -55,12 +61,43 @@ def _offline_counter() -> Callable[[str], int]:
     return lambda text: len(text.encode())
 
 
+def _stem(term: str) -> str:
+    """Deterministic light stemmer shared by query and passage terms."""
+    if len(term) < 4 or any(ch.isdigit() for ch in term):
+        return term
+    if term.endswith("ies") and len(term) > 4:
+        return term[:-3] + "y"
+    if term.endswith("sses"):
+        return term[:-2]
+    for suffix in ("ations", "ation", "tion", "ments", "ment", "ness", "ities", "ity", "al"):
+        if len(term) > len(suffix) + 2 and term.endswith(suffix):
+            term = term[: -len(suffix)]
+            break
+    if term.endswith("ing") and len(term) > 5:
+        term = term[:-3]
+    elif term.endswith("ed") and len(term) > 4:
+        term = term[:-2]
+    elif term.endswith("ly") and len(term) > 5:
+        term = term[:-2]
+    elif term.endswith("es") and len(term) > 4 and term[-3] in "sxzho":
+        term = term[:-2]
+    elif term.endswith("s") and not term.endswith("ss"):
+        term = term[:-1]
+    if term.endswith("e") and len(term) > 4:
+        term = term[:-1]
+    return term
+
+
 def _terms(text: str) -> set[str]:
     return {
-        term.removesuffix("s") if len(term) > 4 and not term.endswith("ss") else term
+        _stem(term)
         for term in _TERM.findall(text.casefold())
-        if term not in _STOP
+        if term not in _STOP and _stem(term) not in _STOP
     }
+
+
+def _sequence(text: str) -> list[str]:
+    return [_stem(term) for term in _TERM.findall(text.casefold()) if term not in _STOP]
 
 
 @dataclass(slots=True)
@@ -87,12 +124,14 @@ def _rank(matches: list[_Match], query: str) -> list[_Match]:
     # scattered through an example. Keep versions and punctuation intact.
     identifiers = set(_IDENTIFIER.findall(query.casefold()))
     literals = set(_TERM.findall(query))
-    words = _TERM.findall(query.casefold())
-    pairs = {(a, b) for a, b in pairwise(words) if a not in _STOP and b not in _STOP}
+    words = _sequence(query)
+    pairs = set(pairwise(words))
 
     def priority(item: _Match) -> tuple[float, int]:
         passage = item.passage
         score = sum((2 if t in item.body_hits else 1) * weights[t] for t in sorted(item.hits))
+        title_terms = item.hits.intersection(_terms(passage.title + " " + passage.prefix))
+        score += 1.25 * sum(weights[t] for t in title_terms)
         score += 6 * len(identifiers.intersection(_IDENTIFIER.findall(passage.title.casefold())))
         # Cover adjacent words such as period + end date, without combining
         # unrelated cells into one phrase.
@@ -100,9 +139,8 @@ def _rank(matches: list[_Match], query: str) -> list[_Match]:
         if pairs:
             phrases = set()
             for field in re.split(r"[\t\n]", text.casefold()):
-                tokens = _TERM.findall(field)
-                phrases.update(pairwise(tokens))
-            score += 2 * len(pairs & phrases)
+                phrases.update(pairwise(_sequence(field)))
+            score += 2.5 * len(pairs & phrases)
         if passage.kind == "table":
             # Prefer the requested row over an incidental mention in a footnote.
             labels = (
@@ -232,12 +270,24 @@ class EvidenceExtractor:
         warnings = (_INJECTION,) if injection else ()
         sections = self._sections(source, query, budget)
         whole = [match for p in sections if (match := self._match(p, terms))]
+        fallback = False
+        if not whole and terms and len(source) > 1:
+            known = sum(self._count(passage.content) for passage in source[:64])
+            if known > 64:
+                # Never return an empty outline for a substantial page solely because
+                # the question paraphrases the text. Expose structural passages instead.
+                fallback = True
+                whole = [
+                    _Match(passage, self._count(passage.content), set(), set())
+                    for passage in source
+                ]
         matches = whole
         partial = False
         if sum(m.tokens for m in whole) > budget:
             matches = []
+            compact_terms = set() if fallback else terms
             for candidate in whole:
-                parts = self._compact(candidate, terms, budget)
+                parts = self._compact(candidate, compact_terms, budget)
                 if not parts:
                     partial = True
                 for part in parts:

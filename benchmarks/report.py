@@ -27,6 +27,7 @@ class Run(Record):
     repeats: int
     pending: tuple[str, ...]
     trials: tuple[Trial, ...]
+    opening: Literal["first", "all"] = "all"
 
 
 def ratio(hits: int, total: int) -> dict[str, int | float | None]:
@@ -169,7 +170,7 @@ def markdown(run: Run) -> str:
     s = summarize(run)
     count = s["all_calls"]
     lines = [
-        f"## {run.profile} · {run.budget} tokens · {run.mode}",
+        f"## {run.profile} · {run.budget} tokens · {run.mode} · opening {run.opening}",
         "",
         f"{s['passed']} passed · {s['failed']} failed · {s['pending']} pending · "
         f"{run.repeats} trial(s) per active case",
@@ -285,7 +286,7 @@ def compare(before: Run, after: Run) -> dict[str, Any]:
     def violations(t: Trial) -> Counter[str]:
         return Counter(v for c in t.calls for v in c.violations)
 
-    for field in ("suite", "tokenizer", "transport", "repeats", "pending"):
+    for field in ("suite", "tokenizer", "transport", "repeats", "pending", "opening"):
         if getattr(before, field) != getattr(after, field):
             raise ValueError(f"Different {field}")
     old, new = summarize(before), summarize(after)

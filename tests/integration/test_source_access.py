@@ -135,3 +135,49 @@ async def test_disallowed_source_destination_never_reaches_transport(url):
         body = {**FIND, "source": {"search_url": url}}
         del body["account"]
         assert (await client.post("/find", json=body)).status_code == 403
+
+
+async def test_single_advertised_form_accepts_hidden_filters_and_div_result_cards():
+    search = "https://catalog.invalid/find"
+    record = "https://catalog.invalid/record/9?part=A"
+    form = (
+        '<form action="/results" method="get">'
+        '<input type="hidden" name="scope" value="all">'
+        '<input type="text" name="q" placeholder="Search the catalog"></form>'
+    )
+    results = (
+        '<div class="cards"><div class="card"><h3><a href="/record/9?part=A">Record nine</a></h3>'
+        "<p>Record nine carries the ceramic sample limit 42.</p>"
+        '<time datetime="2025-05-04">May 2025</time></div>'
+        '<div class="card"><a href="https://other.invalid/outside">Outside record</a></div></div>'
+    )
+    seen: list[str] = []
+
+    def site(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if str(request.url) == search:
+            return _html(form)
+        if (
+            str(request.url)
+            == "https://catalog.invalid/results?scope=all&q=ceramic+sample+limit+42"
+        ):
+            return _html(results)
+        pytest.fail("unexpected site request")
+
+    async def dns(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"] if host == "catalog.invalid" else ["127.0.0.1"]
+
+    fetcher = HttpFetcher(transport=httpx.MockTransport(site), resolver=dns)
+    app = create_app(live_services(fetcher, source_forms=True))
+    async with aclosing(fetcher), client_for(app, False) as client:
+        body = {
+            **FIND,
+            "query": "ceramic sample limit 42",
+            "source": {"search_url": search},
+        }
+        answer = await client.post("/find", json=body)
+    assert answer.status_code == 200
+    hits = answer.json()["results"]
+    assert [item["url"] for item in hits] == [record]
+    assert hits[0]["date"] == "2025-05-04"
+    assert len(seen) == 2

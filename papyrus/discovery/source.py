@@ -119,7 +119,9 @@ def parse_html_candidates(
     """Parse visible links from an HTML search results page without executing scripts."""
     soup = BeautifulSoup(html, "html.parser")
     for hidden in soup.select(
-        'script, style, template, nav, form, footer, [hidden], [aria-hidden="true"]'
+        "script, style, template, nav, header, footer, aside, form, "
+        '[hidden], [aria-hidden="true"], [role="navigation"], [role="banner"], '
+        '[role="contentinfo"], [role="complementary"], [role="search"]'
     ):
         hidden.decompose()
 
@@ -137,12 +139,40 @@ def parse_html_candidates(
         title = link.get_text(" ", strip=True) or resolved
         snippet = ""
         extracted_date: str | None = None
-        parent = link.parent
-        if parent is not None:
-            parent_text = parent.get_text(" ", strip=True)
+        container = link.parent
+        # Result cards often wrap the link in a heading and keep the snippet on a
+        # sibling paragraph. Walk up a few levels, but never absorb a different
+        # result's link, list item, article or table row.
+        for _ in range(3):
+            if container is None or container.name in {"body", "main", "html"}:
+                break
+            if container.name in {"li", "article", "tr", "dd"}:
+                break
+            parent = container.parent
+            if parent is None or parent.name not in {"li", "article", "div", "section", "tr"}:
+                break
+            other_links = set()
+            for anchor in parent.select("a[href]"):
+                other = anchor.get("href")
+                if not isinstance(other, str):
+                    continue
+                other = other.strip()
+                if other.startswith(("#", "javascript:", "mailto:", "tel:")):
+                    continue
+                target = other if is_valid_http_url(other) else urljoin(base_url, other)
+                if target != resolved:
+                    other_links.add(target)
+            if other_links:
+                break
+            container = parent
+        if container is not None and container.name not in {"body", "main", "html"}:
+            parent_text = container.get_text(" ", strip=True)
             if parent_text and parent_text != title:
-                snippet = parent_text[:400]
-            time_tag = parent.find("time")
+                snippet = parent_text
+                if snippet.startswith(title):
+                    snippet = snippet[len(title) :].lstrip(" -:—")
+                snippet = snippet[:400]
+            time_tag = container.find("time")
             if time_tag is not None:
                 dt = time_tag.get("datetime")
                 extracted_date = normalize_date(
