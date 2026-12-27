@@ -212,6 +212,7 @@ _SPAM_PHRASES = (
 
 _HIGH_AUTHORITY_SUFFIXES = (".gov", ".edu", ".mil", ".int")
 _AUTHORITY_SUBDOMAIN_PREFIXES = (
+    "doc.",
     "docs.",
     "developer.",
     "developers.",
@@ -219,7 +220,11 @@ _AUTHORITY_SUBDOMAIN_PREFIXES = (
     "standards.",
     "investors.",
     "investor.",
+    "pkg.",
 )
+_PAGE_EXTENSION = re.compile(r"\.(?:x?html?|aspx?|php|pdf|md|txt)$")
+_PREVIEW = frozenset({"preview", "nightly", "beta", "prerelease", "draft"})
+_VERSION_SEGMENT = re.compile(r"(?:^|/)v?([1-9]\d{0,2})(?=/|$)", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +389,29 @@ def _publisher(host: str) -> str:
     ):
         return labels[-3]
     return labels[-2] if len(labels) >= 2 else ""
+
+
+def _document_focus(
+    path: str,
+    publisher: str,
+    names: set[str],
+    query_terms: set[str],
+    title_terms: set[str],
+) -> tuple[bool, bool]:
+    """Look for the requested subject in the actual page name, not a referrer or snippet."""
+    leaf = unquote(path.rstrip("/").rsplit("/", 1)[-1]).casefold()
+    stem = _PAGE_EXTENSION.sub("", leaf)
+    words = [word for word in _URL_SPLIT_RE.split(stem) if word]
+    compact = "".join(words)
+    if not 3 <= len(compact) <= 90 or compact.isdigit() or compact == publisher:
+        return False, False
+    terms = {_stem(word) for word in words if word not in _STOPWORDS}
+    subject = terms - _PRIMARY_TERMS - _TEMPORAL_CUES - _SECONDARY_TERMS
+    exact = compact in names or stem in names
+    agreement = bool(subject and terms <= query_terms and terms <= title_terms) or (
+        exact and _stem(stem) in title_terms
+    )
+    return exact or agreement, agreement
 
 
 def _spam_score(
@@ -555,6 +583,12 @@ def score_candidates(
         return []
     paths = {(host, urlsplit(item.url).path) for item, _, host, *_ in valid_records}
     english = {host for host, path in paths if path.startswith("/en/")}
+    stable_pages = {
+        (_publisher(host), _normalize_phrase(item.title))
+        for item, _, host, *_ in valid_records
+        if not _PREVIEW.intersection(urlsplit(item.url).path.casefold().split("/"))
+    }
+    requested_numbers = set(re.findall(r"(?<![\w.])v?([1-9]\d{0,2})(?!\w|\.\d)", raw_query, re.I))
 
     # Determine anchor date for freshness without wall-clock drift.
     anchor_date: date | None = explicit_anchor
@@ -634,8 +668,9 @@ def score_candidates(
         if title_overlap == 0.0 and url_hits:
             title_overlap = 0.35 * (url_hits / len(query_term_set))
         path = urlsplit(item.url).path
-        stem = unquote(path.rsplit("/", 1)[-1]).rsplit(".", 1)[0].casefold()
-        focused_page = len(stem) >= 3 and stem in names and stem != _publisher(host)
+        focused_page, corroborated = _document_focus(
+            path, _publisher(host), names, query_term_set, title_set
+        )
         # For English queries, prefer a matching language or the default route
         # when the provider actually returned alternatives on this host.
         locale = re.fullmatch(r"/([a-z]{2}(?:-[A-Za-z]{2})?)(/.*)", path)
@@ -728,6 +763,27 @@ def score_candidates(
         # 8. Spam penalty
         spam_penalty = _spam_score(item, host, raw_title_tokens, cfg)
 
+        # An unrelated site can copy an entire title into an SEO slug. Only
+        # strengthen a path match if its source and edition also fit.
+        if secondary_hits or spam_penalty >= 0.55 or target < 0:
+            focused_page = False
+        aligned_source = focused_page and corroborated and (named or authority >= 0.72)
+        focus = (0.65 if focused_page else 0.0) + (0.75 if aligned_source else 0.0)
+        # A bare integer is weak evidence of a version. Require independent
+        # agreement in both the title and a complete path segment of a manual.
+        edition = bool(
+            primary_hits
+            and not secondary_hits
+            and target >= 0
+            and requested_numbers.intersection(_VERSION_SEGMENT.findall(path), title_set)
+        )
+        preview = bool(
+            _PREVIEW.intersection(path.casefold().split("/"))
+            and not _PREVIEW.intersection(query_raw_tokens)
+            and (publisher, title_norm) in stable_pages
+        )
+        focus += (0.9 if edition else 0) - (0.8 if preview else 0)
+
         # Skip completely irrelevant candidates when requested.
         if (
             cfg.require_query_match
@@ -746,7 +802,7 @@ def score_candidates(
             + cfg.weight_authority * authority
             + cfg.weight_primary * primary_score
             + target
-            + (0.65 if focused_page else 0)
+            + focus
             - (1.0 if localized else 0)
             + (1.2 if named and not secondary_hits else 0)
             - (cfg.penalty_secondary if secondary_hits else 0)
@@ -771,6 +827,12 @@ def score_candidates(
             reasons.append(target_reason)
         if focused_page:
             reasons.append("dedicated page")
+        if aligned_source:
+            reasons.append("title and document path agree")
+        if edition:
+            reasons.append("number in manual title and path")
+        if preview:
+            reasons.append("preview has a published alternative")
         if named and not secondary_hits:
             reasons.append("publisher name match")
         if role_score > 0:
@@ -797,6 +859,7 @@ def score_candidates(
             + cfg.weight_phrase * phrase
             + cfg.weight_title * title_overlap
             + target
+            + focus
         )
         trust = _compute_trust(
             relevance_signal=relevance_signal,

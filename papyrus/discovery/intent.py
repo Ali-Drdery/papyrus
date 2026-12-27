@@ -36,7 +36,7 @@ def _versions(text: str) -> frozenset[str]:
 
 _CODE = re.compile(r"\b(?:[a-zA-Z]{1,10}[-_]?\d{1,7}[a-zA-Z]?|[A-Z]{2,8} \d{2,7})\b")
 _QUOTED = re.compile(r'["“]([^"”\n]{2,100})["”]')
-_SYMBOL = re.compile(r"\b[^\W\d_]+(?:[._/][^\W\d_]+)+\b")
+_SYMBOL = re.compile(r"\b[^\W\d_][^\W_]*(?:(?:::|[._/])[^\W\d_][^\W_]*)+\b")
 _CUTOFF = re.compile(r"\bas of \d{4}-\d{2}-\d{2}\b", re.I)
 
 
@@ -58,20 +58,24 @@ class Targets:
     versions: frozenset[str]
     codes: frozenset[str]
     quotes: tuple[str, ...]
+    scopes: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def parse(cls, query: str) -> "Targets":
         # A cutoff constrains publication, not the edition of the document.
         subject = _CUTOFF.sub("", query)
+        symbols = _SYMBOL.findall(subject)
+        scopes = []
+        for symbol in symbols:
+            if "::" in symbol:
+                namespace, name = symbol.rsplit("::", 1)
+                scopes.append((_words(namespace), _words(name)))
         return cls(
             frozenset(_YEAR.findall(subject)),
             _versions(subject),
             _codes(subject),
-            tuple(
-                _words(s)
-                for s in [*_QUOTED.findall(subject), *_SYMBOL.findall(subject)]
-                if _words(s).strip()
-            ),
+            tuple(_words(s) for s in [*_QUOTED.findall(subject), *symbols] if _words(s).strip()),
+            tuple(scopes),
         )
 
     def score(self, item: Candidate) -> tuple[float, str]:
@@ -108,6 +112,10 @@ class Targets:
             score += 0.5 * sum(q in route for q in self.quotes) / len(self.quotes)
             if route in self.quotes:
                 score += 1
+            # Reference pages often label a type as "Item in package::module"
+            # while the URL places the namespace before the type name.
+            if any(ns in route and name in _words(item.title) for ns, name in self.scopes):
+                score += 1.5
         if score > 0:
             return score, "requested document match"
         return score, "different edition or identifier" if score < 0 else ""

@@ -168,3 +168,76 @@ def test_decimal_measurement_query_does_not_prefer_version_number():
     for candidates in ((bad, good), (good, bad)):
         results = score_candidates(SearchContext(query, None, None), candidates)
         assert results[0].candidate == good
+
+
+@pytest.mark.parametrize(
+    ("query", "primary", "rival"),
+    [
+        (
+            "Drift 2025 annual cash flows property investments and capital expenditure",
+            Candidate(
+                "https://investors.drift.invalid/2025/cash-flows",
+                "2025 annual cash flows",
+                "Consolidated results",
+            ),
+            Candidate(
+                "https://investors.drift.invalid/2025/balance-sheets",
+                "2025 annual balance sheets",
+                "2025 property investments and capital expenditure. Cash reconciliation.",
+            ),
+        ),
+        (
+            "Waterfall minimum version relay timeout options reference",
+            Candidate(
+                "https://docs.river.invalid/reference/waterfall/",
+                "Waterfall reference",
+                "Relay options and control panel.",
+            ),
+            Candidate(
+                "https://replica.invalid/records/1042",
+                "Waterfall reference",
+                "Minimum version for relay timeout options.",
+            ),
+        ),
+        (
+            "Copper api::time::Timer from_ticks_u32 panic overflow",
+            Candidate(
+                "https://doc.copper.invalid/api/time/class.Timer.html",
+                "Timer in api::time",
+                "Timer creation with from_ticks_u32.",
+            ),
+            Candidate(
+                "https://doc.copper.invalid/api/io/class.Timer.html",
+                "Timer in api::io",
+                "Copper from_ticks_u32 panic overflow errors.",
+            ),
+        ),
+        (
+            "Linen 17 timer precision reference",
+            Candidate("https://linen.invalid/docs/17/timer", "Linen 17 timer reference"),
+            Candidate(
+                "https://linen.invalid/docs/current/timer",
+                "Linen 20 timer reference",
+                "Timer precision in current releases and changes since 17.",
+            ),
+        ),
+    ],
+)
+def test_manual_path_and_publisher_beat_mentions_in_snippets(query, primary, rival):
+    for records in ((rival, primary), (primary, rival)):
+        results = score_candidates(SearchContext(query, None, None), records)
+        assert results[0].candidate == primary
+        assert all(0 <= r.result.trust <= 1 and len(r.result.why) <= 300 for r in results)
+
+
+def test_preview_is_demoted_only_with_a_peer_and_without_an_explicit_request():
+    title = "Mica control panel output levels"
+    stable = Candidate("https://docs.mica.invalid/stable/output-levels", title, "Control output.")
+    preview = Candidate(
+        "https://docs.mica.invalid/preview/output-levels", title, "Control panel output."
+    )
+    for query, expected in ((title, stable), ("preview " + title, preview)):
+        results = score_candidates(SearchContext(query, None, None), [preview, stable])
+        assert results[0].candidate == expected
+    only = score_candidates(SearchContext(title, None, None), [preview])
+    assert only[0].candidate == preview and "alternative" not in only[0].result.why
