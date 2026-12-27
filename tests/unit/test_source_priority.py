@@ -6,6 +6,7 @@ import pytest
 
 from papyrus.core.interfaces import Candidate, SearchContext
 from papyrus.core.models import Freshness
+from papyrus.discovery.intent import Targets
 from papyrus.ranking import RankerConfig, score_candidates
 
 
@@ -142,8 +143,6 @@ def test_freshness_and_role_still_apply_with_first_party_host_signal():
 
 
 def test_decimal_measurements_are_not_treated_as_document_versions():
-    from papyrus.discovery.intent import Targets
-
     for query in (
         "What is the capacity at 3.5 kg?",
         "Which timeout applies to 2.75 ms packets?",
@@ -151,6 +150,49 @@ def test_decimal_measurements_are_not_treated_as_document_versions():
     ):
         assert Targets.parse(query).versions == frozenset()
     assert Targets.parse("Willow v2.9 manual").versions == frozenset({"2.9"})
+
+
+@pytest.mark.parametrize("period", ["fiscal year 2025", "FY 2025", "FY25", "FY '25"])
+def test_requested_fiscal_period_beats_comparative_year_and_upload_path(period):
+    query = f"Larch {period} earnings 2024 comparisons"
+    requested = Candidate("https://investors.larch.invalid/2026/results", "Larch Q4FY25 earnings")
+    later = Candidate(
+        "https://investors.larch.invalid/2025/comparisons",
+        "Larch Q4FY26 earnings",
+        "Includes 2025 and 2024 comparisons.",
+    )
+    assert not Targets.parse(query).codes
+    for options in ([later, requested], [requested, later]):
+        assert score_candidates(SearchContext(query, None, None), options)[0].candidate == requested
+
+
+def test_fiscal_matching_keeps_explicit_centuries_and_model_identifiers():
+    targets = Targets.parse("Holly TX-81 FY2025")
+    assert targets.codes == {"tx81"}
+    assert targets.score(Candidate("https://holly.invalid/archive", "FY1925"))[0] < 0
+    assert targets.score(Candidate("https://holly.invalid/annual_FY25_Q4", "Holly"))[0] > 0
+    assert not Targets.parse("As of 2025-01-01 which fiscal year is current?").fiscal_years
+
+
+def test_publisher_reference_needs_requested_format_and_topic_beyond_the_name():
+    module = Candidate(
+        "https://briar.invalid/docs/buffer",
+        "Briar buffer reference",
+        "Pending writes are subject to a per-stream maximum.",
+    )
+    thread = Candidate(
+        "https://help.invalid/questions/21",
+        "Briar pending writes maximum buffer size",
+        "Answers by readers",
+    )
+    unrelated = Candidate("https://briar.invalid/docs/photos", "Briar photo reference")
+    query = "Briar pending writes maximum buffer size documentation"
+    results = score_candidates(SearchContext(query, None, None), [thread, unrelated, module])
+    assert results[0].candidate == module
+    assert "requested publisher reference" in results[0].breakdown.reasons
+    assert "requested publisher reference" not in results[-1].breakdown.reasons
+    forum = score_candidates(SearchContext(query + " forum", None, None), [thread, module])
+    assert all("requested publisher reference" not in r.breakdown.reasons for r in forum)
 
 
 def test_decimal_measurement_query_does_not_prefer_version_number():

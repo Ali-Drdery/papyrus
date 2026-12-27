@@ -8,6 +8,11 @@ from urllib.parse import unquote, urlsplit
 from papyrus.core.interfaces import Candidate
 
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_FISCAL = re.compile(
+    r"(?<![^\W_])(?:q[1-4][ _-]*)?(?:fy|fiscal[ _-]+year)[ _-]*['\u2019]?"
+    r"((?:19|20)?\d{2})(?:q[1-4])?(?![^\W_])",
+    re.I,
+)
 _VERSION = re.compile(r"(?<![\w.])v?(\d{1,3}(?:\.\d{1,4}){1,3})(?!\w|\.\d)", re.I)
 _DATE_DOTTED = re.compile(
     r"^(?:\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|(?:19|20)\d{2}\.\d{1,2}\.\d{1,2})$"
@@ -43,7 +48,7 @@ _CUTOFF = re.compile(r"\bas of \d{4}-\d{2}-\d{2}\b", re.I)
 def _codes(text: str) -> frozenset[str]:
     return frozenset(
         re.sub(r"[-_ ]", "", code.casefold())
-        for code in _CODE.findall(text)
+        for code in _CODE.findall(_FISCAL.sub(" ", text))
         if not _YEAR.search(code) and not re.fullmatch(r"v\d+", code, re.I)
     )
 
@@ -59,12 +64,15 @@ class Targets:
     codes: frozenset[str]
     quotes: tuple[str, ...]
     scopes: tuple[tuple[str, str], ...] = ()
+    fiscal_years: frozenset[str] = frozenset()
+    literals: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, query: str) -> "Targets":
         # A cutoff constrains publication, not the edition of the document.
         subject = _CUTOFF.sub("", query)
         symbols = _SYMBOL.findall(subject)
+        literals = tuple(_words(s) for s in _QUOTED.findall(subject) if _words(s).strip())
         scopes = []
         for symbol in symbols:
             if "::" in symbol:
@@ -74,19 +82,37 @@ class Targets:
             frozenset(_YEAR.findall(subject)),
             _versions(subject),
             _codes(subject),
-            tuple(_words(s) for s in [*_QUOTED.findall(subject), *symbols] if _words(s).strip()),
+            (*literals, *(_words(s) for s in symbols)),
             tuple(scopes),
+            frozenset(_FISCAL.findall(subject)),
+            literals,
         )
+
+    def matches_subject(self, title: str, path: str) -> bool:
+        """An explicit model or quoted subject must identify the document itself."""
+        head = title + " " + unquote(path)
+        if self.codes and not self.codes.intersection(_codes(head)):
+            return False
+        return not self.literals or any(term in _words(head) for term in self.literals)
 
     def score(self, item: Candidate) -> tuple[float, str]:
         """Prefer an identified document over a comparison that only mentions it."""
-        if not (self.years or self.versions or self.codes or self.quotes):
+        if not (self.years or self.fiscal_years or self.versions or self.codes or self.quotes):
             return 0.0, ""
         parts = urlsplit(item.url)
         path = unquote(parts.path)
         head = item.title + " " + path
         score = 0.0
-        if self.years:
+        # The upload path may name the publication year or a comparative
+        # period. Prefer the reporting period explicitly named in the title.
+        periods = self.fiscal_years and (_FISCAL.findall(item.title) or _FISCAL.findall(path))
+        if periods:
+            matched = sum(
+                any(year.endswith(period) or period.endswith(year) for period in periods)
+                for year in self.fiscal_years
+            )
+            score += 1.7 * matched / len(self.fiscal_years) if matched else -1.6
+        elif self.years:
             dates = set(_YEAR.findall(head))
             fraction = len(self.years & dates) / len(self.years)
             score += 1.2 * fraction if fraction else (-1.0 if dates else 0.0)
@@ -127,7 +153,9 @@ def focused_query(query: str, items: Sequence[Candidate]) -> str | None:
         return None
     target = Targets.parse(query)
     if items and (
-        not (target.codes or target.quotes or target.versions or target.years)
+        not (
+            target.codes or target.quotes or target.versions or target.years or target.fiscal_years
+        )
         or any(target.score(item)[0] > 0 for item in items)
     ):
         return None

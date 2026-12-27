@@ -223,6 +223,7 @@ _AUTHORITY_SUBDOMAIN_PREFIXES = (
     "pkg.",
 )
 _PAGE_EXTENSION = re.compile(r"\.(?:x?html?|aspx?|php|pdf|md|txt)$")
+_REFERENCE = frozenset({"doc", "docs", "documentation", "manual", "reference", "specification"})
 _PREVIEW = frozenset({"preview", "nightly", "beta", "prerelease", "draft"})
 _VERSION_SEGMENT = re.compile(r"(?:^|/)v?([1-9]\d{0,2})(?=/|$)", re.I)
 
@@ -519,6 +520,10 @@ def score_candidates(
     if not query_terms:
         query_terms = [_stem(t) for t in query_raw_tokens]
     query_term_set = set(query_terms)
+    wants_reference = bool(_REFERENCE.intersection(query_raw_tokens)) and not (
+        _SECONDARY_TERMS.intersection(query_raw_tokens)
+    )
+    reference_terms = {_stem(word) for word in _REFERENCE}
     query_phrase = _normalize_phrase(raw_query)
     targets = Targets.parse(raw_query)
     names = {
@@ -702,6 +707,8 @@ def score_candidates(
         source_vocab = set(raw_title_tokens) | set(raw_url_tokens) | set(host.split("."))
         primary_hits = source_vocab & _PRIMARY_TERMS
         secondary_hits = source_vocab & _SECONDARY_TERMS
+        if wants_reference and not named and "questions" in raw_url_tokens:
+            secondary_hits.add("questions")
         primary_score = 0.0
         if primary_hits:
             primary_score = min(1.0, 0.55 + 0.2 * (len(primary_hits) - 1))
@@ -769,6 +776,24 @@ def score_candidates(
             focused_page = False
         aligned_source = focused_page and corroborated and (named or authority >= 0.72)
         focus = (0.65 if focused_page else 0.0) + (0.75 if aligned_source else 0.0)
+        # A reference often documents many options on a single page. Its
+        # title may name the module, while a discussion quotes the exact query.
+        publisher_manual = bool(
+            wants_reference
+            and named
+            and (source_vocab & _REFERENCE or authority >= 0.72)
+            and matched_query_terms - reference_terms - {_stem(publisher)}
+            and not secondary_hits
+            and spam_penalty < 0.55
+            and target >= 0
+            and targets.matches_subject(item.title, path)
+        )
+        if publisher_manual:
+            focus += 1.25
+            if publisher in raw_title_tokens and _REFERENCE.intersection(raw_title_tokens):
+                focus += 1.0
+                if _REFERENCE.intersection(raw_url_tokens):
+                    focus += 0.5
         # A bare integer is weak evidence of a version. Require independent
         # agreement in both the title and a complete path segment of a manual.
         edition = bool(
@@ -829,6 +854,8 @@ def score_candidates(
             reasons.append("dedicated page")
         if aligned_source:
             reasons.append("title and document path agree")
+        if publisher_manual:
+            reasons.append("requested publisher reference")
         if edition:
             reasons.append("number in manual title and path")
         if preview:
