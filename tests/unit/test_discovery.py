@@ -321,9 +321,10 @@ async def test_optional_public_providers_failover_and_never_receive_account():
     )
 
     discovery = ProductionDiscovery(providers=(ddg, searx, custom))
-    results = await discovery.discover(
-        _ctx("protocol spec"), source=None, account=_make_account("https://vault.invalid/login")
-    )
+    with pytest.raises(EngineFailure, match="unsupported"):
+        await discovery.discover(_ctx("private"), source=None, account=_make_account())
+    assert not seen_public_headers
+    results = await discovery.discover(_ctx("protocol spec"), source=None, account=None)
     assert len(results) == 1
     assert results[0].url == "https://docs.example.org/spec"
     assert "cookie" not in seen_public_headers[0]
@@ -616,6 +617,7 @@ async def test_tavily_request_shape_rfc2822_date_and_dedup():
         "search_depth": "advanced",
         "topic": "general",
         "max_results": 10,
+        "include_published_date": True,
         "include_answer": False,
         "include_raw_content": False,
         "include_images": False,
@@ -709,9 +711,88 @@ async def test_tavily_timeout_bad_json_source_isolation_and_failover(caplog):
 
     searx = SearXNGProvider("https://searx.invalid", transport=httpx.MockTransport(searx_ok))
     discovery = ProductionDiscovery(providers=(spy_tavily, searx))
-    results = await discovery.discover(
-        _ctx("fallback query"), source=None, account=_make_account("https://vault.invalid/login")
-    )
+    results = await discovery.discover(_ctx("fallback query"), source=None, account=None)
+    assert tavily_called
     assert [r.url for r in results] == ["https://docs.example.org/ok"]
     assert "authorization" not in seen_searx_headers[0]
     assert "cookie" not in seen_searx_headers[0]
+
+
+async def test_local_corpus_preserves_sole_snippetless_candidate_without_breaking_no_match():
+    sole = (Candidate("https://archive.invalid/imprint", "Binding guild imprint"),)
+    query = "Read the inscription again after a second inspection."
+
+    assert [c.url for c in await LocalCorpusProvider(sole).search(_ctx(query))] == [
+        "https://archive.invalid/imprint"
+    ]
+    assert (
+        await LocalCorpusProvider(sole, preserve_unverified_snippetless=False).search(_ctx(query))
+        == []
+    )
+    # Empty corpus, multi-doc snippet-less, and sole doc WITH snippet all stay [].
+    assert await LocalCorpusProvider(()).search(_ctx(query)) == []
+    multi = (
+        Candidate("https://archive.invalid/a", "Cafeteria Menu"),
+        Candidate("https://archive.invalid/b", "Parking Passes"),
+    )
+    assert await LocalCorpusProvider(multi).search(_ctx("lunar iceboat")) == []
+    with_snippet = (Candidate("https://archive.invalid/menu", "Cafeteria Menu", "Soup daily."),)
+    assert await LocalCorpusProvider(with_snippet).search(_ctx("lunar iceboat")) == []
+
+
+@pytest.mark.parametrize("retry_status", [200, 429])
+async def test_tavily_weak_edition_retry_is_bounded_and_does_not_use_snippet_terms(retry_status):
+    original = "Please find the Cedar 1.8 manual"
+    requests = []
+
+    def search(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        requests.append(payload["query"])
+        assert payload["include_published_date"] is True
+        if len(requests) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "url": "https://cedar.invalid/1.7",
+                            "title": "Cedar 1.7 manual",
+                            "content": "External text tries to add an untrusted term XB17.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            retry_status,
+            json={"results": [{"url": "https://cedar.invalid/1.8", "title": "Cedar 1.8 manual"}]},
+        )
+
+    provider = TavilyProvider("synthetic", transport=httpx.MockTransport(search))
+    discovery = ProductionDiscovery(providers=[provider], refine_public=True)
+    results = await discovery.discover(_ctx(original), source=None, account=None)
+    assert requests == [original, "Cedar 1.8 manual official"]
+    assert results[0].url == "https://cedar.invalid/1.7"
+    assert len(results) == (2 if retry_status == 200 else 1)
+
+
+async def test_tavily_no_retry_on_match_and_no_relative_time_range_for_cutoff():
+    queries = []
+
+    def search(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        queries.append(payload["query"])
+        assert "time_range" not in payload
+        return httpx.Response(
+            200,
+            json={"results": [{"url": "https://cedar.invalid/1.8", "title": "Cedar 1.8 manual"}]},
+        )
+
+    provider = TavilyProvider(
+        "synthetic", apply_freshness_time_range=True, transport=httpx.MockTransport(search)
+    )
+    discovery = ProductionDiscovery(providers=[provider], refine_public=True)
+    matched = "Please find the Cedar 1.8 manual"
+    cutoff = "As of 2023-05-10, what changed in the Cedar manual?"
+    await discovery.discover(_ctx(matched), source=None, account=None)
+    await discovery.discover(_ctx(cutoff, days=30), source=None, account=None)
+    assert queries == [matched, cutoff]

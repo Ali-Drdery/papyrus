@@ -7,6 +7,7 @@ from benchmarks.adapters import Corpus
 from papyrus.api.live import live_services
 from papyrus.core.interfaces import PageSnapshot, Services
 from papyrus.discovery import LocalCorpusProvider
+from papyrus.fetching.browser import BrowserRenderer
 from papyrus.fetching.http import HttpFetcher
 
 
@@ -25,8 +26,17 @@ def _http_page(page: PageSnapshot) -> PageSnapshot:
 
 
 def build(corpus: Corpus) -> Services:
+    return _build(corpus, renderer=None)
+
+
+def build_browser(corpus: Corpus) -> Services:
+    """Run the actual Playwright fallback with the same closed HTTP transport."""
+    return _build(corpus, renderer=BrowserRenderer())
+
+
+def _build(corpus: Corpus, renderer: BrowserRenderer | None) -> Services:
     source = replace(corpus, pages={url: _http_page(page) for url, page in corpus.pages.items()})
     return live_services(
-        HttpFetcher(transport=source.transport(), resolver=_offline_dns),
+        HttpFetcher(transport=source.transport(), resolver=_offline_dns, renderer=renderer),
         providers=(LocalCorpusProvider(corpus.candidates),),
     )

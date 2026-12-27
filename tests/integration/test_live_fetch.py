@@ -183,6 +183,9 @@ async def test_tavily_receives_only_source_free_queries_and_no_account_fields():
         assert refused.status_code == 422 and refused.json()["error"]["code"] == "unsupported"
         assert not requests
 
+        refused = await client.post("/find", json={**find, "query": "private-query"})
+        assert refused.status_code == 422 and not requests
+        del find["account"]
         found = await client.post("/find", json={**find, "query": "workshop labels"})
         assert found.status_code == 200 and found.json()["results"][0]["url"] == URL
 

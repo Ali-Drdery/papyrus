@@ -118,7 +118,9 @@ def parse_html_candidates(
 ) -> list[Candidate]:
     """Parse visible links from an HTML search results page without executing scripts."""
     soup = BeautifulSoup(html, "html.parser")
-    for hidden in soup.select("script, style, template, [hidden]"):
+    for hidden in soup.select(
+        'script, style, template, nav, form, footer, [hidden], [aria-hidden="true"]'
+    ):
         hidden.decompose()
 
     candidates: list[Candidate] = []

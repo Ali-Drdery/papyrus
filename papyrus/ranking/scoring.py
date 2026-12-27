@@ -8,10 +8,11 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from papyrus.core.interfaces import Candidate, SearchContext
 from papyrus.core.models import MAX_RESULTS, FindResult
+from papyrus.discovery.intent import Targets
 from papyrus.discovery.urls import deduplication_key, is_valid_http_url, normalize_date
 
 _TOKEN_RE = re.compile(r"[\w]+")
@@ -123,6 +124,10 @@ _PRIMARY_TERMS = frozenset(
         "law",
         "rfc",
         "report",
+        "reports",
+        "filing",
+        "earnings",
+        "statements",
         "charter",
         "bulletin",
         "notice",
@@ -154,6 +159,7 @@ _SECONDARY_TERMS = frozenset(
         "rumor",
         "gossip",
         "review",
+        "explainer",
         "reviews",
     }
 )
@@ -205,23 +211,15 @@ _SPAM_PHRASES = (
 )
 
 _HIGH_AUTHORITY_SUFFIXES = (".gov", ".edu", ".mil", ".int")
-_HIGH_AUTHORITY_HOSTS = frozenset(
-    {
-        "ietf.org",
-        "www.ietf.org",
-        "rfc-editor.org",
-        "www.rfc-editor.org",
-        "w3.org",
-        "www.w3.org",
-        "arxiv.org",
-        "doi.org",
-        "nih.gov",
-        "cdc.gov",
-        "nist.gov",
-        "iso.org",
-    }
+_AUTHORITY_SUBDOMAIN_PREFIXES = (
+    "docs.",
+    "developer.",
+    "developers.",
+    "spec.",
+    "standards.",
+    "investors.",
+    "investor.",
 )
-_AUTHORITY_SUBDOMAIN_PREFIXES = ("docs.", "developer.", "developers.", "spec.", "standards.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,7 +313,7 @@ def tokenize(text: str, *, remove_stopwords: bool = False, stem: bool = False) -
 
 def _url_tokens(url: str) -> list[str]:
     parts = urlsplit(url)
-    path_and_query = f"{parts.path} {parts.query}"
+    path_and_query = f"{unquote(parts.path)} {parts.query}"
     return [tok.casefold() for tok in _URL_SPLIT_RE.split(path_and_query) if len(tok) >= 2]
 
 
@@ -363,13 +361,23 @@ def _authority_score(host: str, config: RankerConfig) -> float:
         d = domain.lower()
         if low.endswith(f".{d}"):
             return max(0.0, min(1.0, score))
-    if low in _HIGH_AUTHORITY_HOSTS:
-        return 0.9
     if any(low.endswith(suffix) for suffix in _HIGH_AUTHORITY_SUFFIXES):
         return 0.85
     if any(low.startswith(prefix) for prefix in _AUTHORITY_SUBDOMAIN_PREFIXES):
         return 0.72
     return 0.35
+
+
+def _publisher(host: str) -> str:
+    # Use the publisher label, never an arbitrary subdomain or query parameter.
+    labels = host.rstrip(".").casefold().split(".")
+    if (
+        len(labels) >= 3
+        and len(labels[-1]) == 2
+        and labels[-2] in {"com", "org", "co", "gov", "ac"}
+    ):
+        return labels[-3]
+    return labels[-2] if len(labels) >= 2 else ""
 
 
 def _spam_score(
@@ -478,6 +486,14 @@ def score_candidates(
         query_terms = [_stem(t) for t in query_raw_tokens]
     query_term_set = set(query_terms)
     query_phrase = _normalize_phrase(raw_query)
+    targets = Targets.parse(raw_query)
+    names = {
+        "".join(query_raw_tokens[i : i + width])
+        for width in (1, 2, 3)
+        for i in range(len(query_raw_tokens) - width + 1)
+        if query_raw_tokens[i] not in _STOPWORDS
+    }
+    names -= _PRIMARY_TERMS | _SECONDARY_TERMS | _TEMPORAL_CUES
 
     # Extract 2- and 3-word salient phrases for partial exact-phrase boosts.
     sub_phrases: list[str] = []
@@ -520,6 +536,9 @@ def score_candidates(
         title_toks = tokenize(cleaned_item.title, remove_stopwords=False, stem=True)
         snippet_toks = tokenize(cleaned_item.snippet, remove_stopwords=False, stem=True)
         url_toks = [_stem(t) for t in _url_tokens(cleaned_item.url)]
+        publisher = _publisher(host)
+        if publisher in names:
+            url_toks.append(_stem(publisher))
         if cleaned_date_str is not None:
             parsed_dates.append(date.fromisoformat(cleaned_date_str))
         valid_records.append(
@@ -528,6 +547,8 @@ def score_candidates(
 
     if not valid_records:
         return []
+    paths = {(host, urlsplit(item.url).path) for item, _, host, *_ in valid_records}
+    english = {host for host, path in paths if path.startswith("/en/")}
 
     # Determine anchor date for freshness without wall-clock drift.
     anchor_date: date | None = explicit_anchor
@@ -585,16 +606,16 @@ def score_candidates(
         snippet_norm = _normalize_phrase(item.snippet)
         phrase = 0.0
         if len(query_raw_tokens) >= 2 and query_phrase:
-            if query_phrase in title_norm:
+            if f" {query_phrase} " in f" {title_norm} ":
                 phrase = 1.0
-            elif query_phrase in snippet_norm:
+            elif f" {query_phrase} " in f" {snippet_norm} ":
                 phrase = 0.75
         if phrase == 0.0 and sub_phrases:
             best_sub = 0.0
             for sp in sub_phrases:
-                if sp in title_norm:
+                if f" {sp} " in f" {title_norm} ":
                     best_sub = max(best_sub, 0.45)
-                elif sp in snippet_norm:
+                elif f" {sp} " in f" {snippet_norm} ":
                     best_sub = max(best_sub, 0.30)
             phrase = best_sub
 
@@ -606,22 +627,49 @@ def score_candidates(
         title_overlap = (title_hits / len(query_term_set)) if query_term_set else 0.0
         if title_overlap == 0.0 and url_hits:
             title_overlap = 0.35 * (url_hits / len(query_term_set))
+        path = urlsplit(item.url).path
+        stem = unquote(path.rsplit("/", 1)[-1]).rsplit(".", 1)[0].casefold()
+        focused_page = len(stem) >= 3 and stem in names and stem != _publisher(host)
+        # For English queries, prefer a matching language or the default route
+        # when the provider actually returned alternatives on this host.
+        locale = re.fullmatch(r"/([a-z]{2}(?:-[A-Za-z]{2})?)(/.*)", path)
+        localized = (
+            locale
+            and raw_query.isascii()
+            and locale[1] not in query_raw_tokens
+            and locale[1] != "en"
+            and (
+                (host, locale[2]) in paths
+                or (host in english and set(query_raw_tokens) & (_PRIMARY_TERMS | _STOPWORDS))
+            )
+        )
 
         # 4. Source authority
         authority = _authority_score(host, cfg)
+        publisher = _publisher(host)
+        named = (
+            (len(publisher) >= 3 or (len(publisher) == 2 and bool(targets.versions)))
+            and not publisher.isdigit()
+            and publisher.replace("-", "") in names
+        )
+        target, target_reason = targets.score(item)
 
         # 5. Primary vs secondary source preference
         raw_title_tokens = tokenize(item.title, remove_stopwords=False, stem=False)
         raw_url_tokens = _url_tokens(item.url)
         raw_snippet_tokens = tokenize(item.snippet, remove_stopwords=False, stem=False)
-        primary_vocab = set(raw_title_tokens) | set(raw_url_tokens) | set(raw_snippet_tokens)
-        primary_hits = primary_vocab & _PRIMARY_TERMS
-        secondary_hits = primary_vocab & _SECONDARY_TERMS
+        source_vocab = set(raw_title_tokens) | set(raw_url_tokens) | set(host.split("."))
+        primary_hits = source_vocab & _PRIMARY_TERMS
+        secondary_hits = source_vocab & _SECONDARY_TERMS
         primary_score = 0.0
         if primary_hits:
-            primary_score += min(1.0, 0.45 + 0.2 * (len(primary_hits) - 1))
-        if secondary_hits and not primary_hits:
-            primary_score -= cfg.penalty_secondary
+            primary_score = min(1.0, 0.55 + 0.2 * (len(primary_hits) - 1))
+        elif set(raw_snippet_tokens) & _PRIMARY_TERMS:
+            primary_score = 0.15
+        if secondary_hits:
+            primary_score = -cfg.penalty_secondary
+        if named and not secondary_hits:
+            primary_score = max(primary_score, 0.65)
 
         # 6. Freshness & superseded signals (disabled for non-temporal / historical queries)
         freshness_score = 0.0
@@ -660,9 +708,9 @@ def score_candidates(
             role_title_hits = len(role_terms & title_set)
             role_url_hits = len(role_terms & url_set)
             role_snippet_hits = len(role_terms & set(snippet_toks))
-            if role_phrase and role_phrase in title_norm:
+            if role_phrase and f" {role_phrase} " in f" {title_norm} ":
                 role_score = 1.0
-            elif role_phrase and role_phrase in snippet_norm:
+            elif role_phrase and f" {role_phrase} " in f" {snippet_norm} ":
                 role_score = 0.78
             elif role_title_hits:
                 role_score = 0.65 * (role_title_hits / len(role_terms))
@@ -675,7 +723,12 @@ def score_candidates(
         spam_penalty = _spam_score(item, host, raw_title_tokens, cfg)
 
         # Skip completely irrelevant candidates when requested.
-        if cfg.require_query_match and not matched_query_terms and role_score == 0.0:
+        if (
+            cfg.require_query_match
+            and not matched_query_terms
+            and role_score == 0.0
+            and target <= 0
+        ):
             continue
         if cfg.drop_spam_above is not None and spam_penalty >= cfg.drop_spam_above:
             continue
@@ -686,6 +739,11 @@ def score_candidates(
             + cfg.weight_title * title_overlap
             + cfg.weight_authority * authority
             + cfg.weight_primary * primary_score
+            + target
+            + (0.65 if focused_page else 0)
+            - (1.0 if localized else 0)
+            + (1.2 if named and not secondary_hits else 0)
+            - (cfg.penalty_secondary if secondary_hits else 0)
             + cfg.weight_freshness * freshness_score
             + cfg.weight_role * role_score
             - cfg.penalty_spam * spam_penalty
@@ -703,8 +761,14 @@ def score_candidates(
             reasons.append("title match")
         elif url_hits > 0:
             reasons.append("URL match")
+        if target_reason:
+            reasons.append(target_reason)
+        if focused_page:
+            reasons.append("dedicated page")
+        if named and not secondary_hits:
+            reasons.append("publisher name match")
         if role_score > 0:
-            reasons.append(f"role match ({role_raw[:40]})")
+            reasons.append("role match")
         if primary_score > 0:
             reasons.append("primary source signal")
         elif primary_score < 0:
@@ -726,6 +790,7 @@ def score_candidates(
             cfg.weight_bm25 * bm25_scaled
             + cfg.weight_phrase * phrase
             + cfg.weight_title * title_overlap
+            + target
         )
         trust = _compute_trust(
             relevance_signal=relevance_signal,
@@ -850,9 +915,13 @@ def score_candidates(
                 else 0.0
             )
             max_sim = max((_jaccard(cand_sig, prev) for prev in selected_sigs), default=0.0)
-            dup_penalty = (
-                cfg.penalty_near_duplicate if max_sim >= cfg.near_duplicate_jaccard else 0.0
+            same_title = any(
+                _normalize_phrase(cand.candidate.title) == _normalize_phrase(prev.candidate.title)
+                and urlsplit(cand.candidate.url).hostname == urlsplit(prev.candidate.url).hostname
+                for prev in selected
             )
+            duplicate = max_sim >= cfg.near_duplicate_jaccard or (same_title and not uncovered)
+            dup_penalty = cfg.penalty_near_duplicate if duplicate else 0.0
             adj_total = cand.breakdown.total + coverage_bonus - dup_penalty
             adj_key = (
                 -round(adj_total, 6),

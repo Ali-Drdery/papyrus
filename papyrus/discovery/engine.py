@@ -9,9 +9,11 @@ from dataclasses import replace
 
 from papyrus.core.interfaces import Candidate, EngineFailure, SearchContext
 from papyrus.core.models import Account, Source
-from papyrus.discovery.providers import DiscoveryProvider, LocalCorpusProvider
+from papyrus.discovery.intent import focused_query
+from papyrus.discovery.providers import DiscoveryProvider, LocalCorpusProvider, TavilyProvider
 from papyrus.discovery.source import SourceSearchAdapter
 from papyrus.discovery.urls import deduplicate_candidates, is_valid_http_url, origin_of
+from papyrus.extraction.passages import contains_directive
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-_]{1,}")
 _CODE_TOKEN_RE = re.compile(r"^[A-Z]{1,4}\-?\d+[A-Z0-9]*$|^\d+[A-Z]{1,3}$")
@@ -94,6 +96,7 @@ class ProductionDiscovery:
         local_corpus: Sequence[Candidate] | None = None,
         allowed_origins: frozenset[tuple[str, str, int]] | None = None,
         restrict_source_to_origin: bool = False,
+        refine_public: bool = False,
         max_candidates: int = 50,
         provider_timeout_seconds: float = 8.0,
     ) -> None:
@@ -106,6 +109,7 @@ class ProductionDiscovery:
         )
         self._allowed_origins = allowed_origins
         self._restrict_source_to_origin = restrict_source_to_origin
+        self._refine_public = refine_public
         self._max_candidates = max_candidates
         self._provider_timeout_seconds = provider_timeout_seconds
 
@@ -117,8 +121,10 @@ class ProductionDiscovery:
     ) -> list[Candidate]:
         filtered: list[Candidate] = []
         for item in deduplicate_candidates(candidates):
-            if not is_valid_http_url(item.url):
+            if not is_valid_http_url(item.url) or contains_directive(item.title):
                 continue
+            if contains_directive(item.snippet):
+                item = replace(item, snippet="")
             origin = origin_of(item.url)
             if required_origin is not None and origin != required_origin:
                 continue
@@ -132,12 +138,19 @@ class ProductionDiscovery:
     async def _run_provider(
         self, provider: DiscoveryProvider, context: SearchContext
     ) -> tuple[bool, list[Candidate]]:
+        items: list[Candidate] | None = None
         try:
             async with asyncio.timeout(self._provider_timeout_seconds):
-                items = await provider.search(context)
-            return True, list(items)
+                items = list(await provider.search(context))
+                if self._refine_public and isinstance(provider, TavilyProvider):
+                    if query := focused_query(context.query, items):
+                        extra = await provider.search(replace(context, query=query))
+                        items.extend(extra)
         except Exception:
-            return False, []
+            # A failed optional retry must not discard the first successful response.
+            if items is None:
+                return False, []
+        return True, items
 
     async def discover(
         self, context: SearchContext, *, source: Source | None, account: Account | None
@@ -159,7 +172,13 @@ class ProductionDiscovery:
         active_providers: list[DiscoveryProvider] = []
         if self._local_provider is not None:
             active_providers.append(self._local_provider)
-        active_providers.extend(self._providers)
+        # Treat an account without an explicit search endpoint as private too.
+        # Never disclose its query, including in a reformulation, to a public provider.
+        active_providers.extend(
+            provider
+            for provider in self._providers
+            if account is None or isinstance(provider, LocalCorpusProvider)
+        )
 
         if not active_providers:
             raise EngineFailure("unsupported")

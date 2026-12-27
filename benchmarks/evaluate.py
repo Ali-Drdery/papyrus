@@ -64,8 +64,12 @@ async def evaluate(
             services = (factory or mock_services)(corpus)
             if mode == "production" and has_mocks(services):
                 raise ValueError("Production mode cannot use the fixture services")
-            async with client_for(create_app(services, settings), loopback) as client:
-                trials.append(await Exchange(client).run(case, counter))
+            try:
+                async with client_for(create_app(services, settings), loopback) as client:
+                    trials.append(await Exchange(client).run(case, counter))
+            finally:
+                if close := getattr(services.fetcher, "aclose", None):
+                    await close()
     suite = json.dumps([asdict(c) for c in CASES], sort_keys=True).encode()
     return Run(
         commit=commit,

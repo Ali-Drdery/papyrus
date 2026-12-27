@@ -1,0 +1,3 @@
+# The original HTTP and browser modules are checked in with CRLF line endings.
+papyrus/fetching/http.py whitespace=cr-at-eol
+papyrus/fetching/browser.py whitespace=cr-at-eol
