@@ -17,6 +17,7 @@ from papyrus.core.interfaces import EngineFailure, PageSnapshot
 from papyrus.core.models import Account, EngineWarning, WarningCode
 
 from .content import analyse, decode
+from .pdf import pdf_text
 from .safety import PinnedBackend, Resolver, allowed_address, system_resolver
 
 _REDIRECTS = {301, 302, 303, 307, 308}
@@ -32,6 +33,8 @@ class FetchConfig:
     large_source_urls: frozenset[str] = frozenset()
     request_timeout: float = 8.0
     max_bytes: int = 2 * 1024 * 1024
+    enable_pdf: bool = False
+    max_pdf_bytes: int = 8 * 1024 * 1024
     max_redirects: int = 5
     retries: int = 1
     cache_ttl: float = 60.0
@@ -101,6 +104,7 @@ class HttpFetcher:
         self._resolver = resolver
         self._renderer = renderer
         self._clock = clock
+        self._pdf_slots = asyncio.Semaphore(2)
         if transport is None:
             transport = httpx.AsyncHTTPTransport(trust_env=False)
             # HTTPX has no public hook for this. Versions are pinned and a test covers it.
@@ -141,7 +145,9 @@ class HttpFetcher:
                 self._cache.popitem(last=False)
         return page
 
-    async def download(self, url: str, account: Account | None) -> Download:
+    async def download(
+        self, url: str, account: Account | None, *, follow_redirects: bool = True
+    ) -> Download:
         """Follow vetted redirects. Also used for every browser subrequest."""
         jar = httpx.Cookies()  # Lives for this call only.
         current = url
@@ -150,14 +156,22 @@ class HttpFetcher:
             try:
                 location = response.headers.get("location")
                 if response.status_code in _REDIRECTS and location:
+                    if not follow_redirects:
+                        raise EngineFailure("blocked")
                     try:
-                        current = str(httpx.URL(current).join(location))
-                    except httpx.InvalidURL:
+                        target = str(httpx.URL(current).join(location))
+                        if _origin(target) != _origin(current):
+                            jar = httpx.Cookies()
+                        current = target
+                    except (ValueError, httpx.InvalidURL):
                         raise EngineFailure("blocked") from None
                     continue
                 content = b""
                 if 200 <= response.status_code < 300:
-                    content = await _read(response, self.config.max_bytes)
+                    media = response.headers.get("content-type", "").partition(";")[0].strip()
+                    pdf = self.config.enable_pdf and media.lower() == "application/pdf"
+                    limit = self.config.max_pdf_bytes if pdf else self.config.max_bytes
+                    content = await _read(response, limit)
                 return Download(
                     response.status_code,
                     current,
@@ -173,7 +187,13 @@ class HttpFetcher:
         try:
             parsed = httpx.URL(url)
             parts = urlsplit(url)
-            if parsed.scheme not in {"http", "https"} or not parsed.host or parts.username:
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.host
+                or parts.username is not None
+                or parts.port == 0
+                or "\\" in url
+            ):
                 raise EngineFailure("blocked")
             origin = _origin(url)
         except (ValueError, httpx.InvalidURL):
@@ -193,7 +213,7 @@ class HttpFetcher:
         if account and (cookie := account.cookie.get_secret_value()):
             login = account.login_url.get_secret_value()
             try:
-                same = _origin(login) == origin
+                same = _origin(login) == origin and urlsplit(login).username is None
             except ValueError:
                 same = False
             if same:
@@ -234,9 +254,14 @@ class HttpFetcher:
 
         message = httpx.Response(200, headers={"content-type": result.content_type})
         media = result.content_type.split(";")[0].strip().lower()
-        if not (media.startswith("text/") or media in _HTML | _OTHER_TEXT):
+        if media == "application/pdf" and self.config.enable_pdf:
+            async with self._pdf_slots:
+                body = await asyncio.to_thread(pdf_text, result.content, self.config.max_bytes)
+            media, lossy = "text/plain", False
+        elif media.startswith("text/") or media in _HTML | _OTHER_TEXT:
+            body, lossy = decode(result.content, message.charset_encoding)
+        else:
             raise EngineFailure("unsupported")
-        body, lossy = decode(result.content, message.charset_encoding)
         if "\x00" in body:
             raise EngineFailure("unsupported")
 

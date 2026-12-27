@@ -7,10 +7,11 @@ import os
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
+from itertools import groupby, pairwise
 from pathlib import Path
 
 import tiktoken
@@ -25,6 +26,7 @@ from papyrus.core.models import (
     OutlineSlice,
 )
 from papyrus.extraction.passages import Passage, passages, smaller_units
+from papyrus.extraction.tables import YEAR, first_column
 
 _INJECTION = EngineWarning(code="injection", detail="Untrusted page instructions were excluded.")
 _PARTIAL = EngineWarning(code="partial", detail="Some complete passages exceeded the limits.")
@@ -34,6 +36,8 @@ _STOP = frozenset(
     "with would you".split()
 )
 _TERM = re.compile(r"[^\W_]+(?:[.:,]\d+)*")
+_IDENTIFIER = re.compile(r"\w+(?:[.\-/]\w+)+")
+_FOOTNOTE = re.compile(r"\s+(?:\(\d{1,2}\)|\[\d{1,2}\])$")
 
 
 @cache
@@ -79,32 +83,71 @@ def _rank(matches: list[_Match], query: str) -> list[_Match]:
     frequency = Counter(term for item in matches for term in item.hits)
     weights = {t: 1 + math.log((1 + len(matches)) / (1 + n)) for t, n in frequency.items()}
 
-    def relevance(item: _Match) -> float:
-        return sum((2 if t in item.body_hits else 1) * weights[t] for t in sorted(item.hits))
-
-    # A case-folded tie must not put MW ahead of an explicit mW request.
+    # A named method or directive in a heading is stronger than the same words
+    # scattered through an example. Keep versions and punctuation intact.
+    identifiers = set(_IDENTIFIER.findall(query.casefold()))
     literals = set(_TERM.findall(query))
+    words = _TERM.findall(query.casefold())
+    pairs = {(a, b) for a, b in pairwise(words) if a not in _STOP and b not in _STOP}
 
     def priority(item: _Match) -> tuple[float, int]:
-        exact = literals.intersection(
-            _TERM.findall(item.passage.title + " " + item.passage.content)
-        )
-        return relevance(item), len(exact)
+        passage = item.passage
+        score = sum((2 if t in item.body_hits else 1) * weights[t] for t in sorted(item.hits))
+        score += 6 * len(identifiers.intersection(_IDENTIFIER.findall(passage.title.casefold())))
+        # Cover adjacent words such as period + end date, without combining
+        # unrelated cells into one phrase.
+        text = passage.prefix + "\n" + passage.text
+        if pairs:
+            phrases = set()
+            for field in re.split(r"[\t\n]", text.casefold()):
+                tokens = _TERM.findall(field)
+                phrases.update(pairwise(tokens))
+            score += 2 * len(pairs & phrases)
+        if passage.kind == "table":
+            # Prefer the requested row over an incidental mention in a footnote.
+            labels = (
+                _terms(_FOOTNOTE.sub("", first_column(line))) for line in passage.text.splitlines()
+            )
+            score += max((len(label) for label in labels if label <= item.hits), default=0)
+        # A case-folded tie must not put MW ahead of an explicit mW request.
+        exact = literals.intersection(_TERM.findall(passage.title + " " + passage.content))
+        return score, len(exact)
 
-    matches.sort(key=priority, reverse=True)
-    strongest = relevance(matches[0]) if matches else 0
+    ordered = sorted(((priority(m), m) for m in matches), key=lambda row: row[0], reverse=True)
+    strongest = ordered[0][0][0] if ordered else 0
     covered: set[str] = set()
     first, rest = [], []
-    for item in matches:
+    for (score, _), item in ordered:
         if item.hits - covered:
             first.append(item)
             covered.update(item.hits)
-        elif relevance(item) >= strongest / 3:
+        elif score >= strongest / 3:
             rest.append(item)
     return first + rest
 
 
-def _slice(page: PageSnapshot, match: _Match, warnings: tuple[EngineWarning, ...]) -> SelectedSlice:
+def _label(match: _Match, repeated: bool) -> str:
+    passage = match.passage
+    label = passage.title
+    if passage.kind == "table" and (repeated or "\t" in label or "\n" not in passage.text):
+        rows = passage.text.splitlines()
+        row = max(rows, key=lambda s: len(_terms(s) & match.hits))
+        name = first_column(row)
+        groups = [s.strip() for s in passage.prefix.splitlines() if s.endswith(":")]
+        periods = [first_column(s) for s in passage.prefix.splitlines() if "ended" in s.lower()]
+        years = " ".join(dict.fromkeys(YEAR.findall(passage.prefix)))
+        parts = (name, *groups[-1:], *periods[-1:], years, label)
+        label = " — ".join(dict.fromkeys(filter(None, parts)))
+    elif repeated or not label:
+        excerpt = passage.text.splitlines()[0]
+        label = " — ".join(dict.fromkeys(filter(None, (label[:40], excerpt))))
+    # Cap only the label, never the saved passage.
+    return " ".join(label[:120].split()).encode()[:180].decode(errors="ignore")
+
+
+def _slice(
+    page: PageSnapshot, match: _Match, warnings: tuple[EngineWarning, ...], repeated: bool
+) -> SelectedSlice:
     passage = match.passage
     content = passage.content
     identity = json.dumps(
@@ -117,13 +160,10 @@ def _slice(page: PageSnapshot, match: _Match, warnings: tuple[EngineWarning, ...
             [w.model_dump() for w in (*page.warnings, *warnings)],
         ]
     ).encode()
-    # Cap only the outline label. The stored passage remains intact.
-    label = passage.title or passage.text.splitlines()[0]
-    title = " ".join(label[:80].split()).encode()[:160].decode(errors="ignore")
     outline = OutlineSlice(
         slice_id="v1-" + sha256(identity).hexdigest()[:24],
         kind=passage.kind,
-        title=title,
+        title=_label(match, repeated),
         tokens=match.tokens,
     )
     return SelectedSlice(outline, content, page.date, warnings)
@@ -136,9 +176,29 @@ class EvidenceExtractor:
     async def extract(self, page: PageSnapshot, *, query: str, token_budget: int) -> Extraction:
         return await asyncio.to_thread(self._select, page, query, token_budget)
 
+    def _sections(self, source: list[Passage], query: str, budget: int) -> Iterator[Passage]:
+        """Keep the definition and explanation of a requested identifier together if possible."""
+        named = set(_IDENTIFIER.findall(query.casefold()))
+        for title, group in groupby(source, key=lambda p: p.title):
+            parts = list(group)
+            if (
+                len(parts) > 1
+                and named.intersection(_IDENTIFIER.findall(title.casefold()))
+                and all(p.kind == "section" and p.prefix == title for p in parts)
+            ):
+                text = "\n".join(s for p in parts for s in (p.text, p.suffix) if s)
+                section = Passage(title, text, prefix=title, splittable=False)
+                if self._count(section.content) <= budget:
+                    yield section
+                    continue
+            yield from parts
+
     def _match(self, passage: Passage, terms: set[str]) -> _Match | None:
-        body = terms.intersection(_terms(passage.text + " " + passage.suffix))
-        hits = body | terms.intersection(_terms(passage.title + " " + passage.prefix))
+        body = terms.intersection(_terms(passage.text))
+        notes = terms.intersection(_terms(passage.suffix))
+        if passage.kind != "table":
+            body |= notes
+        hits = body | notes | terms.intersection(_terms(passage.title + " " + passage.prefix))
         if terms and not hits:
             return None
         return _Match(passage, self._count(passage.content), hits, body)
@@ -159,7 +219,10 @@ class EvidenceExtractor:
                 continue
             if candidate := self._match(part, terms):
                 alternatives.append(candidate)
-        if fits and (not alternatives or sum(m.tokens for m in alternatives) >= match.tokens):
+        if fits and (
+            not alternatives
+            or (match.tokens <= budget // 2 and sum(m.tokens for m in alternatives) >= match.tokens)
+        ):
             return [match]
         return alternatives
 
@@ -167,7 +230,8 @@ class EvidenceExtractor:
         source, injection = passages(page)
         terms = _terms(query)
         warnings = (_INJECTION,) if injection else ()
-        whole = [match for p in source if (match := self._match(p, terms))]
+        sections = self._sections(source, query, budget)
+        whole = [match for p in sections if (match := self._match(p, terms))]
         matches = whole
         partial = False
         if sum(m.tokens for m in whole) > budget:
@@ -187,14 +251,16 @@ class EvidenceExtractor:
         # Reserve the warning up front so stopping at the byte limit cannot overflow it.
         envelope = InspectResponse(outline=[], warnings=[*page.warnings, *warnings, _PARTIAL])
         remaining = RESPONSE_LIMITS["/inspect"] - len(envelope.model_dump_json().encode())
-        for match in _rank(matches, query):
+        ranked = _rank(matches, query)
+        titles = Counter(m.passage.title for m in ranked)
+        for match in ranked:
             if len(selected) == MAX_SLICES:
                 partial = True
                 break
             if match.tokens > budget:
                 partial = True
                 continue
-            item = _slice(page, match, warnings)
+            item = _slice(page, match, warnings, titles[match.passage.title] > 1)
             if item.outline.slice_id in identifiers:
                 continue
             size = len(item.outline.model_dump_json().encode()) + bool(selected)

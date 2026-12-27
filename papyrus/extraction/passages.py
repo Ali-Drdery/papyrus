@@ -10,6 +10,7 @@ from bs4.element import NavigableString, PageElement, Tag
 
 from papyrus.core.interfaces import EngineFailure, PageSnapshot
 from papyrus.core.models import SliceKind
+from papyrus.extraction.tables import NOTE, SCALE, YEAR, fixed_table, read_table, row_units
 
 _DROP = {
     "head",
@@ -19,12 +20,12 @@ _DROP = {
     "template",
     "noscript",
     "nav",
-    "form",
     "iframe",
     "button",
     "input",
     "select",
     "textarea",
+    "label",
     "dialog",
     "footer",
 }
@@ -105,7 +106,7 @@ class Passage:
 type Block = Passage | Literal["scope_end", "list_end"]
 
 
-def _directive(text: str) -> bool:
+def contains_directive(text: str) -> bool:
     # Only normalize the screening copy. Evidence always comes from the source.
     return bool(_DIRECTIVE.search(_INVISIBLE.sub("", text)))
 
@@ -119,6 +120,9 @@ def _clean(soup: BeautifulSoup) -> bool:
         labels = " ".join([str(node.get("id", "")), *node.get_attribute_list("class")])
         if (
             node.name in _DROP
+            # Some publishers wrap the entire article in one form. Its controls are
+            # still excluded individually, as are ordinary search and login forms.
+            or (node.name == "form" and not node.select_one('main, article, [role="main"]'))
             or role in {"navigation", "banner", "contentinfo", "search"}
             or node.has_attr("hidden")
             or str(node.get("aria-hidden", "")).lower() == "true"
@@ -126,7 +130,7 @@ def _clean(soup: BeautifulSoup) -> bool:
             or _NOISE.search(labels)
         ):
             if node.name not in {"head", "script", "style"}:
-                flagged |= _directive(node.get_text(" ", strip=True))
+                flagged |= contains_directive(node.get_text(" ", strip=True))
             node.decompose()
     return flagged
 
@@ -140,31 +144,25 @@ def _words(node: Tag) -> str:
 
 
 def _table(table: Tag) -> Passage:
-    caption = _words(table.caption) if table.caption else ""
-    labels = [caption] if caption else []
-    rows: list[str] = []
-    notes: list[str] = []
-    for row in table.find_all("tr"):
-        cells = row.find_all(["th", "td"], recursive=False)
-        if not cells:
-            continue
-        line = "\t".join(_words(cell) for cell in cells)
-        if not line.strip():
-            continue  # Layout rows cannot supply evidence or a slice title.
-        if row.find_parent("tfoot"):
-            notes.append(line)
-        elif row.find_parent("thead") or (not rows and all(c.name == "th" for c in cells)):
-            labels.append(line)
-        else:
-            rows.append(line)
-    return Passage(
-        caption or (labels[0] if labels else ""),
-        "\n".join(rows),
-        "table",
-        "\n".join(labels),
-        "\n".join(notes),
-        splittable=table.select_one("[rowspan], table") is None,
-    )
+    data = read_table(table, _words)
+    return Passage(data.title, data.body, "table", data.header, data.notes, data.splittable)
+
+
+def _continued_table(previous: Passage, current: Passage) -> None:
+    """A statement split into consecutive period tables may state the scale just once."""
+    if not SCALE.search(previous.prefix) or SCALE.search(current.prefix):
+        return
+    dates = set(YEAR.findall(current.prefix))
+    if not dates or dates != set(YEAR.findall(previous.prefix)):
+        return
+
+    def labels(table: Passage) -> set[str]:
+        return {s.partition("\t")[0].strip() for s in table.text.splitlines() if "\t" in s} - {""}
+
+    # An unrelated table in the same report can use a different scale.
+    if len(labels(previous) & labels(current)) >= 3:
+        scale = next(s for s in previous.prefix.splitlines() if SCALE.search(s))
+        current.prefix = scale + "\n" + current.prefix
 
 
 def _blocks(root: Tag) -> Iterator[Block]:
@@ -185,7 +183,7 @@ def _blocks(root: Tag) -> Iterator[Block]:
             if line := " ".join("".join(parts).split()):
                 yield Passage(line if heading else "", line)
             parts = []
-            heading = not closing and name in _HEADINGS
+            heading = not closing and (name in _HEADINGS or name == "dt")
         if closing:
             if name in {"article", "main", "section"}:
                 yield "scope_end"
@@ -194,7 +192,7 @@ def _blocks(root: Tag) -> Iterator[Block]:
             continue
         if name == "table":
             yield _table(node)
-        elif name == "figure":
+        elif name == "figure" and not node.find("table"):
             caption = _words(node.figcaption) if node.figcaption else ""
             text = _words(node)
             alts = [str(img["alt"]) for img in node.select("img[alt]") if img["alt"]]
@@ -211,13 +209,13 @@ def _screen(blocks: Iterator[Block]) -> tuple[list[Block], bool]:
     flagged = False
     for block in blocks:
         if isinstance(block, Passage):
-            if _directive(block.content):
+            if contains_directive(block.content):
                 flagged = True
                 if block.title:
                     safe.append("scope_end")
                 continue
             previous = safe[-1] if safe else None
-            if isinstance(previous, Passage) and _directive(
+            if isinstance(previous, Passage) and contains_directive(
                 previous.content[-150:] + " " + block.content[:150]
             ):
                 flagged = True
@@ -225,6 +223,17 @@ def _screen(blocks: Iterator[Block]) -> tuple[list[Block], bool]:
                 continue
         safe.append(block)
     return safe, flagged
+
+
+def _plain_text(body: str) -> Iterator[Block]:
+    for page in body.split("\f"):
+        if "\f" in body and (table := fixed_table(page)):
+            yield Passage(table.title, table.body, "table", table.header, table.notes)
+        else:
+            for paragraph in re.split(r"\n\s*\n", page):
+                if paragraph.strip():
+                    yield Passage("", paragraph.strip())
+        yield "scope_end"
 
 
 def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
@@ -237,7 +246,7 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
             br.replace_with("\n")
         blocks = _blocks(soup.body or soup)
     elif media in {"text/plain", "text/markdown"}:
-        blocks = (Passage("", s.strip()) for s in re.split(r"\n\s*\n", page.body) if s.strip())
+        blocks = _plain_text(page.body)
     else:
         raise EngineFailure("unsupported")
 
@@ -269,10 +278,24 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
             continue
         if not block.text.strip():
             continue
+        if previous and previous.kind == "table" and not pending:
+            if NOTE.match(block.text.lstrip()):
+                # Many exports use a separate one-row table for the referenced footnote.
+                additions.append(block.content)
+                continue
+            if block.kind == "table" and not additions:
+                _continued_table(previous, block)
         if (
             previous
             and previous.kind == "section"
-            and previous.text.endswith(":")
+            and (
+                previous.text.endswith(":")
+                or (
+                    block.kind == "table"
+                    and len(previous.text) <= 120
+                    and (SCALE.search(previous.text) or not previous.text.endswith((".", "!", "?")))
+                )
+            )
             and block.kind != "section"
             and not additions
             and not pending
@@ -304,8 +327,9 @@ def smaller_units(passage: Passage) -> Iterator[Passage]:
     if not passage.splittable or passage.kind == "chart":
         return
     if passage.kind == "table":
-        for row in passage.text.splitlines():
-            yield Passage(passage.title, row, "table", passage.prefix, passage.suffix)
+        for group, row in row_units(passage.text):
+            header = "\n".join(filter(None, (passage.prefix, group)))
+            yield Passage(passage.title, row, "table", header, passage.suffix)
         return
     if passage.suffix:
         return

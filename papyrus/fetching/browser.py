@@ -7,6 +7,8 @@ escapes interception fail closed.
 
 import asyncio
 
+from .http import _origin
+
 
 class BrowserRenderer:
     def __init__(self, *, timeout: float = 7.0, max_requests: int = 40) -> None:
@@ -45,17 +47,17 @@ class BrowserRenderer:
                         used > self._max_requests
                         or request.method != "GET"
                         or request.resource_type in {"image", "media", "font"}
+                        or (account is not None and _origin(request.url) != _origin(url))
                     ):
                         await route.abort()
                         return
-                    result = await fetcher.download(request.url, account)
+                    result = await fetcher.download(
+                        request.url, account, follow_redirects=account is None
+                    )
                     await route.fulfill(
                         status=result.status,
                         body=result.content,
-                        headers={
-                            "content-type": result.content_type,
-                            "access-control-allow-origin": "*",
-                        },
+                        headers={"content-type": result.content_type},
                     )
                 except Exception:
                     await route.abort()

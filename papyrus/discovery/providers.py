@@ -104,11 +104,13 @@ class LocalCorpusProvider:
         *,
         provider_name: str = "local-corpus",
         match_all: bool = False,
+        preserve_unverified_snippetless: bool = True,
         max_candidates: int = 50,
     ) -> None:
         self._candidates = tuple(candidates)
         self._name = provider_name
         self._match_all = match_all
+        self._preserve_unverified_snippetless = preserve_unverified_snippetless
         self._max_candidates = max_candidates
 
     @property
@@ -151,6 +153,13 @@ class LocalCorpusProvider:
                 matched.append(item)
                 if len(matched) >= self._max_candidates:
                     break
+        if (
+            not matched
+            and self._preserve_unverified_snippetless
+            and len(deduped) == 1
+            and not deduped[0].snippet.strip()
+        ):
+            return deduped[:1]
         return matched
 
 
@@ -240,11 +249,16 @@ class TavilyProvider:
             "search_depth": self._search_depth,
             "topic": self._topic,
             "max_results": self._max_candidates,
+            "include_published_date": True,
             "include_answer": False,
             "include_raw_content": False,
             "include_images": False,
         }
-        if self._apply_freshness_time_range and context.freshness is not None:
+        if (
+            self._apply_freshness_time_range
+            and context.freshness is not None
+            and not re.search(r"\bas of\b", context.query, re.I)
+        ):
             days = context.freshness.max_age_days
             if days <= 1:
                 payload["time_range"] = "day"
