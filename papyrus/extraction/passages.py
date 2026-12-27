@@ -59,6 +59,9 @@ _CONTINUATION = re.compile(
 # Some headings supply the only date, scale or unit for every value below them.
 _CONTEXT = re.compile(r"[\d(°%/\[]|\b[\wµμ]+[A-Z]\w*\b|\b(?:kg|mg|lb|oz|km|cm|mm|ft|rpm)\b")
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+)")
+_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})")
+_DIVIDER_CELL = re.compile(r":?-+:?")
 _BOUNDARY = _HEADINGS | {
     "article",
     "main",
@@ -90,6 +93,8 @@ class Passage:
     prefix: str = ""
     suffix: str = ""
     splittable: bool = True
+    section: int = 0
+    groups: frozenset[int] = frozenset()
 
     @property
     def content(self) -> str:
@@ -103,7 +108,7 @@ class Passage:
         return " ".join(self.content.split())
 
 
-type Block = Passage | Literal["scope_end", "list_end"]
+type Block = Passage | Literal["scope_end", "list_start", "list_end"]
 
 
 def contains_directive(text: str) -> bool:
@@ -145,7 +150,9 @@ def _words(node: Tag) -> str:
 
 def _table(table: Tag) -> Passage:
     data = read_table(table, _words)
-    return Passage(data.title, data.body, "table", data.header, data.notes, data.splittable)
+    return Passage(
+        data.title, data.body, "table", data.header, data.notes, data.splittable, groups=data.groups
+    )
 
 
 def _continued_table(previous: Passage, current: Passage) -> None:
@@ -170,6 +177,7 @@ def _blocks(root: Tag) -> Iterator[Block]:
     stack: list[tuple[PageElement, bool]] = [(root, False)]
     parts: list[str] = []
     heading = False
+    summaries: list[str] = []
     while stack:
         node, closing = stack.pop()
         if not isinstance(node, Tag):
@@ -181,15 +189,43 @@ def _blocks(root: Tag) -> Iterator[Block]:
         boundary = node is root or name in _BOUNDARY
         if boundary or name in {"figure", "table"}:
             if line := " ".join("".join(parts).split()):
+                if heading and summaries and summaries[-1]:
+                    line = summaries[-1] + "\n" + line
                 yield Passage(line if heading else "", line)
             parts = []
             heading = not closing and (name in _HEADINGS or name == "dt")
         if closing:
-            if name in {"article", "main", "section"}:
+            if name == "details":
+                summaries.pop()
+                yield "scope_end"
+            elif name in {"article", "main", "section"}:
                 yield "scope_end"
             elif name in {"ol", "ul", "dl"}:
                 yield "list_end"
             continue
+        if name == "details":
+            summaries.append("")
+        if name == "summary" and summaries:
+            # Technical manuals often put the signature in a disclosure label,
+            # and reuse the same subheadings for every definition.
+            summary = node.find(_HEADINGS) or node
+            caption = _words(summary)
+            if caption:
+                summaries[-1] = caption
+                yield Passage(caption, caption)
+            continue
+        if name in {"ol", "ul"}:
+            yield "list_start"
+        # Older manuals use a bold paragraph as the heading of a reference entry.
+        if (
+            name == "p"
+            and node.parent
+            and node.parent.name == "li"
+            and len(node.contents) == 1
+            and node.find(["b", "strong"], recursive=False)
+            and node.find_next_sibling("p")
+        ):
+            heading = True
         if name == "table":
             yield _table(node)
         elif name == "figure" and not node.find("table"):
@@ -207,27 +243,75 @@ def _screen(blocks: Iterator[Block]) -> tuple[list[Block], bool]:
     """Screen before joining qualifications. Instructions can straddle a block boundary."""
     safe: list[Block] = []
     flagged = False
+    last_text = None
     for block in blocks:
+        if block == "scope_end":
+            last_text = None
         if isinstance(block, Passage):
             if contains_directive(block.content):
                 flagged = True
                 if block.title:
                     safe.append("scope_end")
+                    last_text = None
                 continue
-            previous = safe[-1] if safe else None
+            previous = safe[last_text] if last_text is not None else None
             if isinstance(previous, Passage) and contains_directive(
                 previous.content[-150:] + " " + block.content[:150]
             ):
                 flagged = True
-                safe.pop()
+                del safe[last_text:]
+                last_text = None
                 continue
+            last_text = len(safe)
         safe.append(block)
     return safe, flagged
 
 
+def _markdown(body: str) -> Iterator[Block]:
+    """Preserve source paragraphs, code fences and pipe-table headers under their headings."""
+    lines: list[str] = []
+    fence = ""
+
+    def flush() -> Iterator[Block]:
+        if not lines:
+            return
+        if (
+            len(lines) >= 3
+            and "|" in lines[0]
+            and "|" in lines[1]
+            and all(
+                _DIVIDER_CELL.fullmatch(c.strip()) for c in lines[1].strip().strip("|").split("|")
+            )
+        ):
+            yield Passage("", "\n".join(lines[2:]), "table", "\n".join(lines[:2]))
+        else:
+            yield Passage("", "\n".join(lines).strip(), splittable=not _FENCE.match(lines[0]))
+        lines.clear()
+
+    for line in body.splitlines():
+        if fence:
+            lines.append(line)
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                fence = ""
+                yield from flush()
+        elif marker := _FENCE.match(line):
+            yield from flush()
+            fence = marker[1]
+            lines.append(line)
+        elif label := _MARKDOWN_HEADING.match(line):
+            yield from flush()
+            yield Passage(label[1], label[1])
+        elif not line.strip():
+            yield from flush()
+        else:
+            lines.append(line)
+    yield from flush()
+
+
 def _plain_text(body: str) -> Iterator[Block]:
+    layout = "\f" in body
     for page in body.split("\f"):
-        if "\f" in body and (table := fixed_table(page)):
+        if layout and (table := fixed_table(page)):
             yield Passage(table.title, table.body, "table", table.header, table.notes)
         else:
             for paragraph in re.split(r"\n\s*\n", page):
@@ -245,7 +329,9 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
         for br in soup.find_all("br"):
             br.replace_with("\n")
         blocks = _blocks(soup.body or soup)
-    elif media in {"text/plain", "text/markdown"}:
+    elif media == "text/markdown":
+        blocks = _markdown(page.body)
+    elif media == "text/plain":
         blocks = _plain_text(page.body)
     else:
         raise EngineFailure("unsupported")
@@ -256,6 +342,8 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
     previous: Passage | None = None
     additions: list[str] = []
     qualifying = False
+    lead_in = False
+    section = 0
 
     def finish() -> None:
         if previous and additions:
@@ -263,16 +351,21 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
             additions.clear()
 
     for block in safe:
+        if block == "list_start":
+            qualifying |= lead_in
+            continue
         if block == "list_end":
-            qualifying = False
+            qualifying = lead_in = False
             continue
         if block == "scope_end":
             finish()
             heading, pending = "", ""
             previous = None
-            qualifying = False
+            qualifying = lead_in = False
             continue
         if block.kind == "section" and block.title:
+            section += 1
+            lead_in = False
             heading = pending = block.title
             qualifying = bool(previous and _CONTINUATION.match(heading))
             continue
@@ -302,21 +395,23 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
         ):
             # A short introduction belongs to the table or figure it labels.
             pending = result.pop().content
-            qualifying = False
+            qualifying = lead_in = False
         if previous and (
             qualifying
+            or lead_in
             or (not pending and block.kind == "section" and _CONTINUATION.match(block.text))
         ):
             additions.extend(filter(None, (pending, block.content)))
         else:
             finish()
+            block.section = section
             block.title = block.title or heading
             label = pending or (heading if _CONTEXT.search(heading) else "")
             block.prefix = "\n".join(filter(None, (label, block.prefix)))
             result.append(block)
             previous = block
-        # A lead-in governs the whole list, not just the first bullet.
-        qualifying |= block.kind == "section" and block.text.endswith(":")
+        # Only an explicit list keeps the lead-in active beyond the next block.
+        lead_in = block.kind == "section" and block.text.endswith(":")
         pending = ""
     finish()
     return result, flagged or excluded
@@ -327,7 +422,7 @@ def smaller_units(passage: Passage) -> Iterator[Passage]:
     if not passage.splittable or passage.kind == "chart":
         return
     if passage.kind == "table":
-        for group, row in row_units(passage.text):
+        for group, row in row_units(passage.text, passage.groups):
             header = "\n".join(filter(None, (passage.prefix, group)))
             yield Passage(passage.title, row, "table", header, passage.suffix)
         return

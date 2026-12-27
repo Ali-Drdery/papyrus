@@ -215,20 +215,30 @@ class EvidenceExtractor:
         return await asyncio.to_thread(self._select, page, query, token_budget)
 
     def _sections(self, source: list[Passage], query: str, budget: int) -> Iterator[Passage]:
-        """Keep the definition and explanation of a requested identifier together if possible."""
+        """Keep a requested definition and its conditions in a self-contained passage."""
         named = set(_IDENTIFIER.findall(query.casefold()))
-        for title, group in groupby(source, key=lambda p: p.title):
+        terms = _terms(query)
+        for (_, title), group in groupby(source, key=lambda p: (p.section, p.title)):
             parts = list(group)
+            label = _terms(title)
+            specific = len(label) >= 2 or title.isupper()
+            requested = named.intersection(_IDENTIFIER.findall(title.casefold())) or (
+                specific and label and label <= terms
+            )
             if (
                 len(parts) > 1
-                and named.intersection(_IDENTIFIER.findall(title.casefold()))
-                and all(p.kind == "section" and p.prefix == title for p in parts)
+                and requested
+                and all(p.kind == "section" and p.prefix in {"", title} for p in parts)
             ):
                 text = "\n".join(s for p in parts for s in (p.text, p.suffix) if s)
                 section = Passage(title, text, prefix=title, splittable=False)
                 if self._count(section.content) <= budget:
                     yield section
                     continue
+            if specific and label & terms:
+                for p in parts:
+                    if p.kind == "section" and not p.prefix:
+                        p.prefix = title
             yield from parts
 
     def _match(self, passage: Passage, terms: set[str]) -> _Match | None:
