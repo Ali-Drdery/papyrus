@@ -95,6 +95,7 @@ class Passage:
     splittable: bool = True
     section: int = 0
     groups: frozenset[int] = frozenset()
+    definition: bool = False
 
     @property
     def content(self) -> str:
@@ -150,6 +151,22 @@ def _words(node: Tag) -> str:
 
 def _table(table: Tag) -> Passage:
     data = read_table(table, _words)
+    # A compact name/value block describes one setting. Its individual fields
+    # (a default, scope, unit, etc.) are not independent table records.
+    rows = data.body.splitlines()
+    if (
+        not data.header
+        and 2 <= len(rows) <= 8
+        and all(row.count("\t") == 1 and row.partition("\t")[0].endswith(":") for row in rows)
+    ):
+        return Passage(
+            rows[0].split("\t")[1],
+            data.body,
+            "table",
+            suffix=data.notes,
+            splittable=False,
+            definition=True,
+        )
     return Passage(
         data.title, data.body, "table", data.header, data.notes, data.splittable, groups=data.groups
     )
@@ -372,6 +389,15 @@ def passages(page: PageSnapshot) -> tuple[list[Passage], bool]:
         if not block.text.strip():
             continue
         if previous and previous.kind == "table" and not pending:
+            if (
+                block.kind == "section"
+                and not additions
+                and previous.definition
+                and len(block.text) <= 1600
+            ):
+                # Keep the adjacent explanation with the field values it qualifies.
+                additions.append(block.content)
+                continue
             if NOTE.match(block.text.lstrip()):
                 # Many exports use a separate one-row table for the referenced footnote.
                 additions.append(block.content)

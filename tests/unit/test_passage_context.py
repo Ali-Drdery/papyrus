@@ -107,3 +107,58 @@ async def test_split_instruction_across_list_boundary_is_still_screened():
     )
     assert [s.content for s in result.slices] == ["Circuits close at 18:00."]
     assert "injection" in {w.code for w in result.warnings}
+
+
+async def test_directive_table_and_following_exception_form_one_record():
+    def directive(key: str, value: str, reason: str) -> str:
+        return f"""<table>
+            <tr><th>Setting:</th><td>{key}</td></tr>
+            <tr><th>Default:</th><td>{value}</td></tr>
+            <tr><th>Scope:</th><td>Workshop</td></tr>
+            </table><p>{reason}</p>"""
+
+    html = directive("fan_limit", "125 mW", "Zero stops the motor.")
+    html += directive("vent_limit", "4.50 mW", "Setting 0 disables the check.")
+    result = await _select(html, "vent_limit default value that disables the check")
+    first = result.slices[0]
+    assert first.outline.kind == "table" and "vent_limit" in first.outline.title
+    assert "Default:\t4.50 mW" in first.content and "0 disables the check." in first.content
+    assert "125 mW" not in first.content
+    tight = await _select(html, "vent_limit", 5)
+    assert not tight.slices and "partial" in {w.code for w in tight.warnings}
+
+
+async def test_requested_adjacent_attributes_keep_labels_ranges_and_units():
+    html = """<dl>
+        <dt>Pitch.min</dt><dd>Lower bound \N{MINUS SIGN}11.0 mV.</dd>
+        <dt>Pitch.max</dt><dd>Upper bound +19.0 mV.</dd>
+        <dt>Pitch.resolution</dt><dd>Step 0.125 mV.</dd>
+        <dt>Roll.max</dt><dd>Upper bound +3.0 V.</dd></dl>"""
+    result = await _select(html, "Pitch minimum maximum and resolution")
+    first = result.slices[0]
+    assert "Pitch.min\nLower bound \N{MINUS SIGN}11.0 mV." in first.content
+    assert "Pitch.max\nUpper bound +19.0 mV." in first.content
+    assert "Pitch.resolution\nStep 0.125 mV." in first.content
+    assert "Roll" not in first.content
+    tight = await _select(html, "Pitch minimum maximum and resolution", 6)
+    assert tight.slices and all(s.content.count("Pitch.") == 1 for s in tight.slices)
+
+
+async def test_signature_and_explanation_across_blocks_without_the_next_method():
+    html = """<section><h3>moveCursor</h3>
+        <div>public void moveCursor(int steps)</div>
+        <div>Moves at most 8 positions without crossing a boundary.</div></section>
+        <section><h3>moveCursor</h3><p>Test override of 76 steps.</p></section>"""
+    result = await _select(html, "moveCursor steps boundary")
+    first = result.slices[0]
+    assert "moveCursor(int steps)" in first.content and "at most 8 positions" in first.content
+    assert "76 steps" not in first.content
+
+
+async def test_exact_option_and_version_become_separate_attributable_facts():
+    html = """<h2>Prior version</h2><p>The optional station key has a previous value.</p>
+        <details><summary>PX</summary><p>Apply only if the key has no value.</p></details>
+        <h2>Release notes</h2><p>Version 6.2 added the PX option.</p>"""
+    result = await _select(html, "PX option version for a key with no value")
+    assert "PX\nApply only if the key has no value." in result.slices[0].content
+    assert any("Version 6.2 added the PX option." in item.content for item in result.slices)
