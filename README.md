@@ -41,11 +41,20 @@ Startup rejects conflicting settings.
 python -m papyrus.api.live --port 8787
 ```
 
+The production server enables safe same-origin GET search forms advertised by an
+explicitly supplied site, one targeted weak-search retry, and bounded PDF text
+extraction when `pdftotext`/`prlimit` are available. Disable these with
+`--no-source-forms`, `--no-refine` and `--no-pdf`.
+
 Public providers receive the source-free query text without account fields.
 A supplied `source.search_url` never falls back to public search. Its
 [request convention](docs/contracts.md#discovery-uncertainty) remains unverified.
 Without a provider, nonblank `/find` requests return `unsupported`. Direct
-`/inspect` and `/open` still work.
+`/inspect` and `/open` still work. For a sanitized manual check of
+`/find -> /inspect -> /open` without printing keys, credentials, page text or
+full URLs, run `python -m benchmarks.diagnose --query "your public query"` in an
+environment where `TAVILY_API_KEY` is exported privately; it also accepts
+`--url`, `--source` or `--depth`.
 
 For JavaScript-only pages, install the optional extra with
 `python -m pip install -c constraints.txt -e ".[dev,browser]"`, run
@@ -90,8 +99,9 @@ and use another terminal in this checkout for a complete local exchange.
 
 Stop the server with Ctrl+C. For both servers, `--port` overrides
 `PORT`. Set `PAPYRUS_EVIDENCE_TOKENS` in the shell to change the local inspection
-budget (default 512). See [the shell examples](.env.example). The mock server
-and tests make no outbound calls.
+budget (live default 1024, mock server default 512). See
+[the shell examples](.env.example). The mock server and tests make no outbound
+calls.
 
 ## Integration map
 

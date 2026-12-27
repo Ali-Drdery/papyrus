@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -28,6 +29,7 @@ from papyrus.discovery import (
     origin_of,
     same_origin,
 )
+from papyrus.discovery.source import parse_html_candidates
 
 pytestmark = pytest.mark.anyio
 
@@ -796,3 +798,28 @@ async def test_tavily_no_retry_on_match_and_no_relative_time_range_for_cutoff():
     await discovery.discover(_ctx(matched), source=None, account=None)
     await discovery.discover(_ctx(cutoff, days=30), source=None, account=None)
     assert queries == [matched, cutoff]
+
+
+def test_result_cards_do_not_merge_neighbouring_snippets_or_dates():
+    html = """
+    <div class="cards">
+      <div class="card"><h3><a href="/record/1">First record</a></h3>
+        <p>First record carries the ceramic limit 42.</p>
+        <time datetime="2025-05-04">May 2025</time></div>
+      <div class="card"><h3><a href="/record/2">Second record</a></h3>
+        <p>Second record carries the metal limit 17.</p>
+        <time datetime="2024-01-09">January 2024</time></div>
+    </div>
+    """
+    hits = parse_html_candidates(
+        html,
+        base_url="https://catalog.invalid/search",
+        convention=SourceConvention(
+            response_format="html", html_item_selector="a[href]", max_candidates=60
+        ),
+    )
+    by_path = {urlsplit(hit.url).path: hit for hit in hits}
+    first, second = by_path["/record/1"], by_path["/record/2"]
+    assert first.date == "2025-05-04" and second.date == "2024-01-09"
+    assert "First record carries" in first.snippet and "Second record" not in first.snippet
+    assert "Second record carries" in second.snippet and "First record" not in second.snippet

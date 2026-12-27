@@ -269,3 +269,16 @@ async def test_browser_fallback_success_and_failure():
     broken = make(lambda r: html(SHELL), renderer=Renderer(RuntimeError("synthetic")))
     page = await broken.fetch(URL, account=None)
     assert page.body == "" and page.warnings[0].code == "partial"
+
+
+async def test_json_ld_and_last_modified_dates_are_preserved():
+    json_ld = (
+        '<script type="application/ld+json">{"datePublished": "2025-07-09"}</script>' + ARTICLE
+    )
+    assert (await make(lambda r: html(json_ld)).fetch(URL, account=None)).date == "2025-07-09"
+    headers = {
+        "content-type": "text/html",
+        "last-modified": "Wed, 09 Jul 2025 12:00:00 GMT",
+    }
+    plain = lambda r: httpx.Response(200, headers=headers, content=ARTICLE)  # noqa: E731
+    assert (await make(plain).fetch(URL, account=None)).date == "2025-07-09"

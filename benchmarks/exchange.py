@@ -102,8 +102,13 @@ class Reply:
 
 
 class Exchange:
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, *, opening: Literal["first", "all"] = "all"
+    ) -> None:
+        if opening not in {"first", "all"}:
+            raise ValueError("Unknown opening policy")
         self.client = client
+        self.opening = opening
         self.replies: list[Reply] = []
         self.opened: list[tuple[str, OpenResponse]] = []
         self.failures: set[str] = set()
@@ -147,8 +152,9 @@ class Exchange:
         if len({item.slice_id for item in outline}) != len(outline):
             first.violations.append("duplicate_id")
             return
+        targets = outline[:1] if self.opening == "first" else outline
         seen = set()
-        for item in outline:
+        for item in targets:
             initial = await self.read(url, item)
             if isinstance(initial.body, OpenResponse):
                 if initial.body.content in seen:

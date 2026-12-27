@@ -50,6 +50,7 @@ class Download:
     content_type: str
     content: bytes
     cache_control: str
+    last_modified: str = ""
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -178,6 +179,7 @@ class HttpFetcher:
                     response.headers.get("content-type", ""),
                     content,
                     response.headers.get("cache-control", "").lower(),
+                    response.headers.get("last-modified", ""),
                 )
             finally:
                 await response.aclose()
@@ -267,7 +269,7 @@ class HttpFetcher:
 
         warnings, declared, kind = [], None, "ok" if body.strip() else "empty"
         if media in _HTML:
-            kind, declared = await asyncio.to_thread(analyse, body)
+            kind, declared = await asyncio.to_thread(analyse, body, result.last_modified)
         if kind == "shell" and self._renderer:
             try:
                 rendered = await self._renderer.render(result.url, self, account)

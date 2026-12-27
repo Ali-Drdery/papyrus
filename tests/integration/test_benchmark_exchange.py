@@ -14,7 +14,7 @@ from benchmarks.metrics import Counter, tokenizer
 from benchmarks.report import costs
 from papyrus.api.app import create_app
 from papyrus.core.config import RESPONSE_LIMITS, Settings
-from papyrus.core.interfaces import Fetcher
+from papyrus.core.interfaces import Extraction, Fetcher, SelectedSlice
 from papyrus.core.models import (
     FindResponse,
     FindResult,
@@ -28,11 +28,46 @@ COUNT = tokenizer("estimate")
 BY_NAME = {c.name: c for c in CASES}
 
 
-async def run_case(case, *, budget=512, **adapters):
+async def run_case(case, *, budget=512, opening="all", **adapters):
     services = replace(mock_services(Corpus.build(case.documents, hints=True)), **adapters)
     app = create_app(services, Settings(evidence_tokens=budget))
     async with client_for(app, False) as client:
-        return await Exchange(client).run(case, COUNT)
+        return await Exchange(client, opening=opening).run(case, COUNT)
+
+
+async def test_first_slice_opening_is_measured_separately_from_full_outline():
+    class TwoSlices:
+        async def extract(self, page, *, query, token_budget):
+            quote = LOAN_CASE.expected[0].quote
+            first = SelectedSlice(
+                OutlineSlice(
+                    slice_id="first",
+                    kind="section",
+                    title="Introduction",
+                    tokens=COUNT.count("Print collection handbook"),
+                ),
+                "Print collection handbook",
+                page.date,
+            )
+            second = SelectedSlice(
+                OutlineSlice(
+                    slice_id="second",
+                    kind="section",
+                    title="Loan terms",
+                    tokens=COUNT.count(quote),
+                ),
+                quote,
+                page.date,
+            )
+            return Extraction((first, second))
+
+    first = await run_case(LOAN_CASE, extractor=TwoSlices(), opening="first")
+    assert first.accuracy.supported == 0
+    assert {"facts", "quotation", "evidence"} <= set(first.failures)
+    assert [c.path for c in first.calls] == ["/find", "/inspect", "/open"]
+    full = await run_case(LOAN_CASE, extractor=TwoSlices(), opening="all")
+    assert not full.failures and full.accuracy.supported == 1
+    assert [c.path for c in full.calls] == ["/find", "/inspect", "/open", "/open"]
 
 
 async def test_necessary_exception_cannot_be_traded_for_savings():

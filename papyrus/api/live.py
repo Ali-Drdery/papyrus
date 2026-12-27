@@ -29,6 +29,8 @@ from papyrus.fetching.http import FetchConfig, HttpFetcher
 from papyrus.ranking import HybridRanker, RankerConfig
 from papyrus.storage.memory import MemorySliceStore
 
+DEFAULT_LIVE_EVIDENCE_TOKENS = 1024
+
 
 def live_services(
     fetcher: HttpFetcher,
@@ -61,7 +63,11 @@ async def serve(
     source_forms: bool = False,
 ) -> None:
     budget = os.environ.get("PAPYRUS_EVIDENCE_TOKENS")
-    settings = Settings(evidence_tokens=int(budget)) if budget is not None else Settings()
+    settings = (
+        Settings(evidence_tokens=int(budget))
+        if budget is not None
+        else Settings(evidence_tokens=DEFAULT_LIVE_EVIDENCE_TOKENS)
+    )
     fetcher = HttpFetcher(
         FetchConfig(large_source_urls=settings.large_source_urls, enable_pdf=enable_pdf),
         renderer=BrowserRenderer() if browser else None,
@@ -80,14 +86,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", str(DEFAULT_PORT)))
     parser.add_argument("--browser", action="store_true", help="enable the Playwright fallback")
-    parser.add_argument("--pdf", action="store_true", help="enable bounded PDF text extraction")
     parser.add_argument(
-        "--refine", action="store_true", help="allow one targeted retry of weak Tavily searches"
+        "--pdf", action="store_true", default=None, help="enable bounded PDF text extraction"
+    )
+    parser.add_argument(
+        "--no-pdf", dest="pdf", action="store_false", help="disable PDF text extraction"
+    )
+    parser.add_argument(
+        "--refine",
+        action="store_true",
+        default=True,
+        help="allow one targeted retry of weak Tavily searches (default)",
+    )
+    parser.add_argument(
+        "--no-refine", dest="refine", action="store_false", help="disable weak-search retry"
     )
     parser.add_argument(
         "--source-forms",
         action="store_true",
-        help="use an explicitly advertised HTTPS search form on the supplied site",
+        default=True,
+        help="use an explicitly advertised HTTPS search form on the supplied site (default)",
+    )
+    parser.add_argument(
+        "--no-source-forms", dest="source_forms", action="store_false", help="disable site forms"
     )
     parser.add_argument(
         "--duckduckgo", action="store_true", help="send source-free queries to DuckDuckGo HTML"
@@ -97,6 +118,7 @@ def main() -> None:
         parser.error("--port must be between 1 and 65535")
     if options.pdf and not pdf.available():
         parser.error("--pdf requires Linux memfd, pdftotext and prlimit")
+    enable_pdf = options.pdf if options.pdf is not None else pdf.available()
 
     providers: list[DiscoveryProvider] = []
     try:
@@ -122,7 +144,7 @@ def main() -> None:
             options.port,
             options.browser,
             providers=providers,
-            enable_pdf=options.pdf,
+            enable_pdf=enable_pdf,
             refine_public=options.refine,
             source_forms=options.source_forms,
         )

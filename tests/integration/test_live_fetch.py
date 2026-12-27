@@ -248,3 +248,20 @@ def test_production_cli_rejects_conflicts_and_invalid_keys(
     launch.assert_not_called()
     output = capsys.readouterr()
     assert "synthetic" not in output.out + output.err
+
+
+def test_production_cli_enables_safe_source_forms_refinement_and_pdf(monkeypatch, capsys):
+    from papyrus.fetching import pdf
+
+    launch = AsyncMock()
+    monkeypatch.setattr("papyrus.api.live.serve", launch)
+    for name in ("TAVILY_API_KEY", "PAPYRUS_SEARXNG_URL", "PAPYRUS_EVIDENCE_TOKENS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "argv", ["papyrus.api.live"])
+    main()
+    launch.assert_awaited_once()
+    kwargs = launch.await_args.kwargs
+    assert kwargs["source_forms"] is True
+    assert kwargs["refine_public"] is True
+    assert kwargs["enable_pdf"] is pdf.available()
+    capsys.readouterr()

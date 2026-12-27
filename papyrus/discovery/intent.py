@@ -8,7 +8,32 @@ from urllib.parse import unquote, urlsplit
 from papyrus.core.interfaces import Candidate
 
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-_VERSION = re.compile(r"\bv?(\d{1,3}(?:\.\d{1,4}){1,3})(?!\w|\.\d)", re.I)
+_VERSION = re.compile(r"(?<![\w.])v?(\d{1,3}(?:\.\d{1,4}){1,3})(?!\w|\.\d)", re.I)
+_DATE_DOTTED = re.compile(
+    r"^(?:\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}|(?:19|20)\d{2}\.\d{1,2}\.\d{1,2})$"
+)
+_AFTER_VERSION = re.compile(
+    r"^\s*(?:%|‰|°[CFK]?|(?:kg|g|mg|µg|ug|lb|lbs|oz|km|cm|mm|nm|m|ft|in|mi|s|sec|ms|us|ns|"
+    r"min|h|hr|hrs|hours?|days?|weeks?|months?|years?|million|billion|trillion|thousand|"
+    r"hz|khz|mhz|ghz|w|kw|mw|gw|v|mv|kv|a|ma|j|kj|pa|kpa|mpa|bar|psi|gb|mb|kb|tb|dpi|fps|"
+    r"rpm|mph|kph)(?![a-z]))",
+    re.I,
+)
+
+
+def _versions(text: str) -> frozenset[str]:
+    found: set[str] = set()
+    for match in _VERSION.finditer(text):
+        value = match.group(1)
+        if _DATE_DOTTED.fullmatch(value):
+            continue
+        if not match.group(0).casefold().startswith("v"):
+            if _AFTER_VERSION.match(text[match.end() : match.end() + 24]):
+                continue
+        found.add(value)
+    return frozenset(found)
+
+
 _CODE = re.compile(r"\b(?:[a-zA-Z]{1,10}[-_]?\d{1,7}[a-zA-Z]?|[A-Z]{2,8} \d{2,7})\b")
 _QUOTED = re.compile(r'["“]([^"”\n]{2,100})["”]')
 _SYMBOL = re.compile(r"\b[^\W\d_]+(?:[._/][^\W\d_]+)+\b")
@@ -40,7 +65,7 @@ class Targets:
         subject = _CUTOFF.sub("", query)
         return cls(
             frozenset(_YEAR.findall(subject)),
-            frozenset(_VERSION.findall(subject)),
+            _versions(subject),
             _codes(subject),
             tuple(
                 _words(s)
@@ -62,7 +87,7 @@ class Targets:
             fraction = len(self.years & dates) / len(self.years)
             score += 1.2 * fraction if fraction else (-1.0 if dates else 0.0)
         if self.versions:
-            editions = _VERSION.findall(head)
+            editions = _versions(head)
             hit = any(
                 v == target or v.startswith(target + ".")
                 for target in self.versions

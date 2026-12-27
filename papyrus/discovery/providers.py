@@ -66,16 +66,22 @@ _STOPWORDS = frozenset(
 
 
 def _stem_token(token: str) -> str:
-    """Tiny deterministic English suffix normalizer for local corpus recall."""
+    """Deterministic light English stemmer for local corpus recall."""
     if len(token) < 4 or any(ch.isdigit() for ch in token):
         return token
     if token.endswith("ies") and len(token) > 4:
         return token[:-3] + "y"
     if token.endswith("sses"):
         return token[:-2]
+    for suffix in ("ations", "ation", "tion", "ments", "ment", "ness", "ities", "ity", "al"):
+        if len(token) > len(suffix) + 2 and token.endswith(suffix):
+            token = token[: -len(suffix)]
+            break
     if token.endswith("ing") and len(token) > 5:
         token = token[:-3]
     elif token.endswith("ed") and len(token) > 4:
+        token = token[:-2]
+    elif token.endswith("ly") and len(token) > 5:
         token = token[:-2]
     elif token.endswith("es") and len(token) > 4 and token[-3] in "sxzho":
         token = token[:-2]
